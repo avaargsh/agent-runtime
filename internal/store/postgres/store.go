@@ -406,6 +406,24 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("record circuit breaker retention migration: %w", err)
 		}
 	}
+	var v17Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 17)",
+	).Scan(&v17Applied); err != nil {
+		return fmt.Errorf("read Coding checkpoint migration ledger: %w", err)
+	}
+	if !v17Applied {
+		script, err := migrationFiles.ReadFile("migrations/0017_runtime_coding_checkpoint.up.sql")
+		if err != nil {
+			return fmt.Errorf("read Coding checkpoint migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply Coding checkpoint migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (17)"); err != nil {
+			return fmt.Errorf("record Coding checkpoint migration: %w", err)
+		}
+	}
 	if err := verifyCircuitBreakerTransitionCatalog(ctx, tx); err != nil {
 		return err
 	}
