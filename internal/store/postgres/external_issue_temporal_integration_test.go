@@ -67,11 +67,9 @@ func TestExternalIssueAdmissionTemporalRecovery(t *testing.T) {
 	if err != nil || runs != 1 || pending != 1 || preAttempts != 0 {
 		t.Fatalf("expected one fresh external Run/start request: %d/%d/%d (%v)", runs, pending, preAttempts, err)
 	}
-	var issue struct {
-		IssueURL string `json:"issue_url"`
-	}
-	if err := json.Unmarshal(raw, &issue); err != nil || issue.IssueURL != "https://github.com/avaargsh/tmp/issues/1" {
-		t.Fatal("persisted input is not the disposable Issue")
+	_, inputDigest, err := run.DecodeDisposableIssueInput(raw)
+	if err != nil {
+		t.Fatalf("persisted Coding Issue input refused: %v", err)
 	}
 	binary := os.Getenv("RUNTIME_ISSUE_TEMPORAL_CLI")
 	if !filepath.IsAbs(binary) {
@@ -202,6 +200,15 @@ wait:
 	if err != nil || runs != 1 || starts != 1 || delivered != 1 || attempts != 1 || turns != 1 ||
 		checkpoints != 0 || runStatus != string(run.StatusQueued) {
 		t.Fatalf("identity-only probe duplicated or advanced business state: %d/%d/%d/%d/%d/%d/%s (%v)", runs, starts, delivered, attempts, turns, checkpoints, runStatus, err)
+	}
+	var recoveredRaw []byte
+	err = pool.QueryRow(ctx, "SELECT input FROM runs WHERE run_id=$1::uuid AND tenant_id=$2", runID, tenant).Scan(&recoveredRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, recoveredDigest, err := run.DecodeDisposableIssueInput(recoveredRaw)
+	if err != nil || recoveredDigest != inputDigest {
+		t.Fatal("typed Coding Issue input changed across Worker recovery")
 	}
 	t.Logf("Same external Run %s, Temporal execution %s, Attempt %s, Turn %s after Worker SIGKILL; business Run remains QUEUED", runID, execution, recovered.AttemptID, recovered.TurnID)
 }
