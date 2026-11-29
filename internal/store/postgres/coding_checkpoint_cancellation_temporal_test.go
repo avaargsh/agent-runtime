@@ -11,6 +11,7 @@ import (
 
 	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/startdispatch"
+	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -137,6 +138,46 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	}
 	assertPersisted()
 
+	codingRef := run.AcceptedCodingRef{
+		TenantID: receipt.TenantID, RunID: receipt.RunID, WorkflowID: receipt.WorkflowID,
+		RunIntentID: receipt.RunIntentID, RequestDigest: receipt.RequestDigest,
+	}
+	requestID := uuid.NewString()
+	if _, err := store.InspectCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
+		t.Fatalf("unexpected request before recording: %v", err)
+	}
+	saved, err := store.RecordCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID, requestID)
+	if err != nil || saved.RequestID != requestID || saved.RecordedAt.IsZero() {
+		t.Fatalf("request did not persist: %+v (%v)", saved, err)
+	}
+	assertPersisted()
+	// Reopen the repository after discarding the original write receipt.
+	reopened := postgres.New(pool)
+	got, err := reopened.InspectCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID)
+	if err != nil || got != saved {
+		t.Fatalf("reopened repository did not find the same request: %+v (%v)", got, err)
+	}
+	replay, err := reopened.RecordCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID, requestID)
+	if err != nil || replay != saved {
+		t.Fatalf("same ID changed the recorded request: %+v (%v)", replay, err)
+	}
+	crossTenant := codingRef
+	crossTenant.TenantID += "-other"
+	for _, rejected := range []struct {
+		ref                    run.AcceptedCodingRef
+		executionID, requestID string
+	}{
+		{codingRef, dispatch.ExecutionID, uuid.NewString()},
+		{codingRef, uuid.NewString(), requestID},
+		{crossTenant, dispatch.ExecutionID, requestID},
+	} {
+		if _, err := reopened.RecordCodingCancelRequest(stepCtx, rejected.ref, rejected.executionID, rejected.requestID); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
+			t.Fatalf("conflicting request accepted: %v", err)
+		}
+	}
+	if _, err := pool.Exec(stepCtx, "UPDATE runtime_coding_cancel_requests SET request_id=request_id"); err == nil {
+		t.Fatal("recorded request is mutable")
+	}
 	// Submit the cancellation through a disposable client. The test transport
 	// boundary discards the successful ACK by tearing down the sender; the
 	// observer starts with only the original execution/request identity.
@@ -150,7 +191,7 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		WorkflowExecution: &commonpb.WorkflowExecution{
 			WorkflowId: receipt.WorkflowID, RunId: dispatch.ExecutionID,
 		},
-		RequestId: uuid.NewString(),
+		RequestId: got.RequestID,
 		Identity:  "coding-cancel-ack-probe",
 	}
 	_, submitErr := sender.WorkflowService().RequestCancelWorkflowExecution(stepCtx, request)
@@ -222,6 +263,10 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		t.Fatalf("startup acceptance mapping changed after cancellation: %+v (%v)", accepted, err)
 	}
 	assertPersisted()
+	finalRequest, err := reopened.InspectCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID)
+	if err != nil || finalRequest != saved {
+		t.Fatalf("Temporal cancellation changed the request record: %+v (%v)", finalRequest, err)
+	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("expected a single probe activity, got %d", got)
 	}
