@@ -107,7 +107,7 @@ func TestSecurityAuditTruncateGuardUpgradesPreviouslyAppliedV4(t *testing.T) {
 	// Reproduce a database genuinely stopped at v4 by removing later schema and ledger entries.
 	for _, sql := range []string{
 		"DROP TABLE runtime_coding_cancel_requests",
-		"DELETE FROM runtime_schema_migrations WHERE version = 18",
+		"DELETE FROM runtime_schema_migrations WHERE version IN (18,19)",
 		"DROP TABLE runtime_coding_checkpoints",
 		"DELETE FROM runtime_schema_migrations WHERE version = 17",
 		"DROP TABLE runtime_current_attempts",
@@ -168,8 +168,8 @@ func TestSecurityAuditTruncateGuardUpgradesPreviouslyAppliedV4(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT max(version) FROM runtime_schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 18 {
-		t.Fatalf("migration version after v4-to-latest upgrade = %d, want 18", version)
+	if version != 19 {
+		t.Fatalf("migration version after v4-to-latest upgrade = %d, want 19", version)
 	}
 	if _, err := pool.Exec(ctx, `TRUNCATE runtime_security_audit_events`); err == nil {
 		t.Fatal("previously applied v4 database still permits audit TRUNCATE")

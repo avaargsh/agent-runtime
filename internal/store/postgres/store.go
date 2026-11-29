@@ -442,6 +442,24 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("record Coding cancellation request migration: %w", err)
 		}
 	}
+	var v19Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 19)",
+	).Scan(&v19Applied); err != nil {
+		return fmt.Errorf("read pre-bind Coding cancellation request migration ledger: %w", err)
+	}
+	if !v19Applied {
+		script, err := migrationFiles.ReadFile("migrations/0019_runtime_prebind_coding_cancel_request.up.sql")
+		if err != nil {
+			return fmt.Errorf("read pre-bind Coding cancellation request migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply pre-bind Coding cancellation request migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (19)"); err != nil {
+			return fmt.Errorf("record pre-bind Coding cancellation request migration: %w", err)
+		}
+	}
 	if err := verifyCircuitBreakerTransitionCatalog(ctx, tx); err != nil {
 		return err
 	}

@@ -154,6 +154,18 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	if _, err := store.RecordCodingCancelRequest(stepCtx, codingRef, uuid.NewString(), requestID); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
 		t.Fatalf("unbound cancellation was recorded: %v", err)
 	}
+	pendingRequest, err := store.RecordPendingCodingCancelRequest(stepCtx, codingRef, requestID)
+	if err != nil || pendingRequest.RequestID != requestID || pendingRequest.ExecutionID != "" || pendingRequest.RecordedAt.IsZero() {
+		t.Fatalf("pre-bind request did not remain unbound: %+v (%v)", pendingRequest, err)
+	}
+	reopenedBeforeBind := postgres.New(pool)
+	gotPending, err := reopenedBeforeBind.RecordPendingCodingCancelRequest(stepCtx, codingRef, requestID)
+	if err != nil || gotPending != pendingRequest {
+		t.Fatalf("pre-bind replay changed the request: %+v (%v)", gotPending, err)
+	}
+	if _, err := reopenedBeforeBind.RecordPendingCodingCancelRequest(stepCtx, codingRef, uuid.NewString()); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
+		t.Fatalf("changed pre-bind request ID was not denied: %v", err)
+	}
 	busy, err := startdispatch.DispatchOnce(stepCtx, store, c, "coding-cancel-contender", time.Minute, time.Millisecond)
 	if err != nil || busy.Found || busy.Delivered {
 		t.Fatalf("temporary absence must not permit a second leased start: %+v (%v)", busy, err)
@@ -164,7 +176,7 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		(SELECT count(*) FROM runtime_outbox WHERE aggregate_id=$1::uuid AND delivered_at IS NULL),
 		(SELECT count(*) FROM runtime_coding_cancel_requests)
 		FROM runs WHERE run_id=$1::uuid`, receipt.RunID).Scan(&state, &pending, &requests)
-	if err != nil || state != string(run.StatusQueued) || pending != 1 || requests != 0 {
+	if err != nil || state != string(run.StatusQueued) || pending != 1 || requests != 1 {
 		t.Fatalf("absence changed business state or discarded the start: %s/%d/%d (%v)", state, pending, requests, err)
 	}
 
@@ -183,6 +195,19 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		t.Fatalf("original start did not become visible: %v", err)
 	}
 	exactExecution := description.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+	var before startdispatch.ProbeResult
+	select {
+	case before = <-committed:
+	case <-stepCtx.Done():
+		t.Fatal("probe did not commit its checkpoint")
+	}
+	if before.RunID != receipt.RunID || before.ExecutionID != exactExecution || before.AttemptID == "" || before.TurnID == "" {
+		t.Fatalf("unexpected checkpoint identity: %+v", before)
+	}
+
+	if _, err := store.InspectCodingCancelRequest(stepCtx, codingRef, exactExecution); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
+		t.Fatalf("checkpoint alone must not expose a bound request before the start is verified: %v", err)
+	}
 	var dispatch startdispatch.Result
 	for {
 		dispatch, err = startdispatch.DispatchOnce(stepCtx, store, start, "coding-cancel-reconcile", time.Minute, time.Millisecond)
@@ -198,16 +223,6 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	if err != nil || !dispatch.Delivered || dispatch.RunID != receipt.RunID || dispatch.ExecutionID != exactExecution || start.calls != 1 {
 		t.Fatalf("reconciliation did not recover the same start: %+v (%v), calls=%d", dispatch, err, start.calls)
 	}
-	var before startdispatch.ProbeResult
-	select {
-	case before = <-committed:
-	case <-stepCtx.Done():
-		t.Fatal("probe did not commit its checkpoint")
-	}
-	if before.RunID != receipt.RunID || before.ExecutionID != dispatch.ExecutionID || before.AttemptID == "" || before.TurnID == "" {
-		t.Fatalf("unexpected checkpoint identity: %+v", before)
-	}
-
 	assertPersisted := func() {
 		t.Helper()
 		var bound, oneDeliveredStart bool
@@ -235,14 +250,11 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	}
 	assertPersisted()
 
-	if _, err := store.InspectCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
-		t.Fatalf("unexpected request before recording: %v", err)
+	saved, err := store.InspectCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID)
+	if err != nil || saved.RequestID != pendingRequest.RequestID || saved.RecordedAt != pendingRequest.RecordedAt ||
+		saved.ExecutionID != exactExecution {
+		t.Fatalf("original pending request did not bind to the verified execution: %+v (%v)", saved, err)
 	}
-	saved, err := store.RecordCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID, requestID)
-	if err != nil || saved.RequestID != requestID || saved.RecordedAt.IsZero() {
-		t.Fatalf("request did not persist: %+v (%v)", saved, err)
-	}
-	assertPersisted()
 	// Reopen the repository after discarding the original write receipt.
 	reopened := postgres.New(pool)
 	got, err := reopened.InspectCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID)

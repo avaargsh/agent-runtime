@@ -22,6 +22,64 @@ type CodingCancelRequest struct {
 	RecordedAt  time.Time
 }
 
+// RecordPendingCodingCancelRequest stores a pre-bind request for a trusted
+// caller that has already authorized cancellation. It never guesses an
+// execution ID or changes the start outbox or business Run.
+func (s *Store) RecordPendingCodingCancelRequest(ctx context.Context, ref run.AcceptedCodingRef, requestID string) (CodingCancelRequest, error) {
+	if ref.Validate() != nil || !canonicalCancelID(requestID) {
+		return CodingCancelRequest{}, ErrCodingCancelRequestDenied
+	}
+	runs, principals, _, err := s.runIntentRelations()
+	if err != nil {
+		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
+	}
+	_, requests := s.codingCancelRelations()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+
+	var input []byte
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT r.input FROM %s r
+		JOIN %s p ON p.tenant_id=r.tenant_id AND p.run_id=r.run_id
+		WHERE r.tenant_id=$1 AND r.run_id=$2::uuid AND r.workflow_id=$3
+		  AND r.run_intent_id=$4::uuid AND r.source_request_digest=$5 AND r.status='QUEUED'
+		FOR SHARE OF r
+	`, runs, principals), ref.TenantID, ref.RunID, ref.WorkflowID, ref.RunIntentID, ref.RequestDigest).Scan(&input)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CodingCancelRequest{}, ErrCodingCancelRequestDenied
+	}
+	if err != nil {
+		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
+	}
+	if _, _, err := run.DecodeDisposableIssueInput(input); err != nil {
+		return CodingCancelRequest{}, ErrCodingCancelRequestDenied
+	}
+	_, err = tx.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s (run_id, request_id) VALUES ($1::uuid,$2::uuid)
+		ON CONFLICT (run_id) DO NOTHING
+	`, requests), ref.RunID, requestID)
+	if err != nil {
+		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
+	}
+	got := CodingCancelRequest{AcceptedCodingRef: ref}
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT request_id::text, recorded_at FROM %s WHERE run_id=$1::uuid
+	`, requests), ref.RunID).Scan(&got.RequestID, &got.RecordedAt)
+	if err != nil {
+		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
+	}
+	if got.RequestID != requestID {
+		return CodingCancelRequest{}, ErrCodingCancelRequestDenied
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
+	}
+	return got, nil
+}
+
 // RecordCodingCancelRequest is an internal store operation, not an auth check.
 // The caller must establish authorization before using this pre-effect lane.
 // The first ID wins; only the same request for the exact binding can replay.
@@ -29,7 +87,7 @@ func (s *Store) RecordCodingCancelRequest(ctx context.Context, ref run.AcceptedC
 	if ref.Validate() != nil || !canonicalCancelID(executionID) || !canonicalCancelID(requestID) {
 		return CodingCancelRequest{}, ErrCodingCancelRequestDenied
 	}
-	runs, _, _, err := s.runIntentRelations()
+	runs, _, outbox, err := s.runIntentRelations()
 	if err != nil {
 		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
 	}
@@ -52,7 +110,7 @@ func (s *Store) RecordCodingCancelRequest(ctx context.Context, ref run.AcceptedC
 	if err != nil {
 		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
 	}
-	got, err := readCodingCancelRequest(ctx, tx, checkpoints, requests, ref, executionID)
+	got, err := readCodingCancelRequest(ctx, tx, checkpoints, requests, outbox, ref, executionID)
 	if err != nil {
 		return CodingCancelRequest{}, err
 	}
@@ -71,20 +129,23 @@ func (s *Store) InspectCodingCancelRequest(ctx context.Context, ref run.Accepted
 	if ref.Validate() != nil || !canonicalCancelID(executionID) {
 		return CodingCancelRequest{}, ErrCodingCancelRequestDenied
 	}
-	if _, _, _, err := s.runIntentRelations(); err != nil {
+	_, _, outbox, err := s.runIntentRelations()
+	if err != nil {
 		return CodingCancelRequest{}, run.ErrRepositoryUnavailable
 	}
 	checkpoints, requests := s.codingCancelRelations()
-	return readCodingCancelRequest(ctx, s.pool, checkpoints, requests, ref, executionID)
+	return readCodingCancelRequest(ctx, s.pool, checkpoints, requests, outbox, ref, executionID)
 }
 
-func readCodingCancelRequest(ctx context.Context, q checkpointQueryer, checkpoints, requests string, ref run.AcceptedCodingRef, executionID string) (CodingCancelRequest, error) {
+func readCodingCancelRequest(ctx context.Context, q checkpointQueryer, checkpoints, requests, outbox string, ref run.AcceptedCodingRef, executionID string) (CodingCancelRequest, error) {
 	got := CodingCancelRequest{AcceptedCodingRef: ref, ExecutionID: executionID}
 	err := q.QueryRow(ctx, fmt.Sprintf(`
 		SELECT q.request_id::text, q.recorded_at FROM %s q JOIN %s c USING (run_id)
 		WHERE c.tenant_id=$1 AND c.run_id=$2::uuid AND c.workflow_id=$3
 		  AND c.run_intent_id=$4::uuid AND c.request_digest=$5 AND c.execution_id=$6::uuid
-	`, requests, checkpoints), ref.TenantID, ref.RunID, ref.WorkflowID, ref.RunIntentID, ref.RequestDigest, executionID).
+		  AND EXISTS (SELECT 1 FROM %s o WHERE o.aggregate_id=c.run_id
+		    AND o.event_type='RUN_START_REQUESTED' AND o.delivered_at IS NOT NULL)
+	`, requests, checkpoints, outbox), ref.TenantID, ref.RunID, ref.WorkflowID, ref.RunIntentID, ref.RequestDigest, executionID).
 		Scan(&got.RequestID, &got.RecordedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CodingCancelRequest{}, ErrCodingCancelRequestDenied

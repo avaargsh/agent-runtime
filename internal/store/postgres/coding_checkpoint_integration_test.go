@@ -7,6 +7,7 @@ import (
 
 	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
+	"github.com/google/uuid"
 )
 
 const disposableCodingIssueFixture = `{"kind":"github.issue.fix.v1","issue_url":"https://github.com/avaargsh/tmp/issues/1","issue_snapshot_digest":"sha256:1dbe66a090f87fe6e19af59c00956346b6bfeed8907c31cfe58eb6196addfaad","target_branch":"main","experiment_baseline_sha":"c40b13960956eab74c5061e1cac8887194a70d3f","integration_baseline_sha":"c40b13960956eab74c5061e1cac8887194a70d3f","acceptance_rules_digest":"sha256:3333333333333333333333333333333333333333333333333333333333333333","budget":{"max_tokens":1000,"max_runtime_seconds":600,"max_sandbox_seconds":300}}`
@@ -31,6 +32,11 @@ func TestDisposableCodingCheckpoint(t *testing.T) {
 			}
 			ref := run.AcceptedCodingRef{TenantID: receipt.TenantID, RunID: receipt.RunID, RunIntentID: receipt.RunIntentID,
 				RequestDigest: receipt.RequestDigest, WorkflowID: receipt.WorkflowID}
+			if !tc.allowed {
+				if _, err := store.RecordPendingCodingCancelRequest(ctx, ref, uuid.NewString()); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
+					t.Fatalf("ordinary SRE input entered pre-bind Coding cancellation: %v", err)
+				}
+			}
 			const execution = "00000000-0000-4000-8000-000000000031"
 			first, err := store.PrepareDisposableCoding(ctx, ref, execution)
 			expected := 0
