@@ -25,6 +25,26 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
+// Pause the first dispatch after PostgreSQL grants its lease but before Temporal sees the request.
+type heldCodingStart struct {
+	lostStartACK
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *heldCodingStart) ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, wf interface{}, args ...interface{}) (client.WorkflowRun, error) {
+	select {
+	case h.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-h.release:
+		return h.lostStartACK.ExecuteWorkflow(ctx, options, wf, args...)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T) {
 	if os.Getenv("RUNTIME_TEMPORAL_INTEGRATION") != "1" {
 		t.Skip("requires real Temporal CLI dev server and PostgreSQL")
@@ -95,12 +115,89 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	}
 	defer w.Stop()
 
-	dispatch, err := startdispatch.DispatchOnce(ctx, store, c, "coding-cancel-probe", time.Minute, time.Millisecond)
-	if err != nil || !dispatch.Delivered || dispatch.RunID != receipt.RunID || dispatch.ExecutionID == "" {
-		t.Fatalf("dispatch did not bind the exact Temporal execution: %+v (%v)", dispatch, err)
-	}
 	stepCtx, stop := context.WithTimeout(ctx, 8*time.Second)
 	defer stop()
+	codingRef := run.AcceptedCodingRef{
+		TenantID: receipt.TenantID, RunID: receipt.RunID, WorkflowID: receipt.WorkflowID,
+		RunIntentID: receipt.RunIntentID, RequestDigest: receipt.RequestDigest,
+	}
+	requestID := uuid.NewString()
+	start := &heldCodingStart{
+		lostStartACK: lostStartACK{Client: c},
+		entered:      make(chan struct{}, 1),
+		release:      make(chan struct{}),
+	}
+	type dispatchOutcome struct {
+		result startdispatch.Result
+		err    error
+	}
+	finished := make(chan dispatchOutcome, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		result, err := startdispatch.DispatchOnce(stepCtx, store, start, "coding-cancel-probe", time.Minute, time.Millisecond)
+		finished <- dispatchOutcome{result, err}
+	}()
+	defer func() { stop(); <-exited }()
+	select {
+	case <-start.entered:
+	case early := <-finished:
+		t.Fatalf("first dispatcher exited before acquiring the lease: %+v", early)
+	case <-stepCtx.Done():
+		t.Fatal("first dispatcher did not reach the network boundary")
+	}
+
+	var absent *serviceerror.NotFound
+	if _, err := c.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, ""); !errors.As(err, &absent) {
+		t.Fatalf("paused first start must be absent at Temporal: %v", err)
+	}
+	if _, err := store.RecordCodingCancelRequest(stepCtx, codingRef, uuid.NewString(), requestID); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
+		t.Fatalf("unbound cancellation was recorded: %v", err)
+	}
+	busy, err := startdispatch.DispatchOnce(stepCtx, store, c, "coding-cancel-contender", time.Minute, time.Millisecond)
+	if err != nil || busy.Found || busy.Delivered {
+		t.Fatalf("temporary absence must not permit a second leased start: %+v (%v)", busy, err)
+	}
+	var state string
+	var pending, requests int
+	err = pool.QueryRow(stepCtx, `SELECT status,
+		(SELECT count(*) FROM runtime_outbox WHERE aggregate_id=$1::uuid AND delivered_at IS NULL),
+		(SELECT count(*) FROM runtime_coding_cancel_requests)
+		FROM runs WHERE run_id=$1::uuid`, receipt.RunID).Scan(&state, &pending, &requests)
+	if err != nil || state != string(run.StatusQueued) || pending != 1 || requests != 0 {
+		t.Fatalf("absence changed business state or discarded the start: %s/%d/%d (%v)", state, pending, requests, err)
+	}
+
+	close(start.release)
+	var first dispatchOutcome
+	select {
+	case first = <-finished:
+	case <-stepCtx.Done():
+		t.Fatal("original dispatcher did not finish")
+	}
+	if !errors.Is(first.err, startdispatch.ErrUnverifiedStart) || first.result.Delivered || first.result.RunID != receipt.RunID || start.calls != 1 {
+		t.Fatalf("lost ACK did not preserve the original start: %+v (%v), calls=%d", first.result, first.err, start.calls)
+	}
+	description, err := c.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, "")
+	if err != nil || description.GetWorkflowExecutionInfo().GetExecution().GetRunId() == "" {
+		t.Fatalf("original start did not become visible: %v", err)
+	}
+	exactExecution := description.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+	var dispatch startdispatch.Result
+	for {
+		dispatch, err = startdispatch.DispatchOnce(stepCtx, store, start, "coding-cancel-reconcile", time.Minute, time.Millisecond)
+		if err != nil || dispatch.Found {
+			break
+		}
+		select {
+		case <-stepCtx.Done():
+			t.Fatal("original start was not reclaimable for reconciliation")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err != nil || !dispatch.Delivered || dispatch.RunID != receipt.RunID || dispatch.ExecutionID != exactExecution || start.calls != 1 {
+		t.Fatalf("reconciliation did not recover the same start: %+v (%v), calls=%d", dispatch, err, start.calls)
+	}
 	var before startdispatch.ProbeResult
 	select {
 	case before = <-committed:
@@ -138,11 +235,6 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	}
 	assertPersisted()
 
-	codingRef := run.AcceptedCodingRef{
-		TenantID: receipt.TenantID, RunID: receipt.RunID, WorkflowID: receipt.WorkflowID,
-		RunIntentID: receipt.RunIntentID, RequestDigest: receipt.RequestDigest,
-	}
-	requestID := uuid.NewString()
 	if _, err := store.InspectCodingCancelRequest(stepCtx, codingRef, dispatch.ExecutionID); !errors.Is(err, postgres.ErrCodingCancelRequestDenied) {
 		t.Fatalf("unexpected request before recording: %v", err)
 	}
