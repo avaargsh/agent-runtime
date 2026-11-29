@@ -209,3 +209,23 @@ This snapshot is intentionally commit-scoped. Update it only when new evidence i
 - [ ] Restart Runtime/Worker and recover the same Session/Run binding.
 
 No production-readiness claim is allowed until the relevant P0 gates have S3 evidence. A green unit-test workflow alone is not a release gate for production reliability.
+
+### Optional fixed-input Worker model probe (non-production)
+
+Provision an isolated PostgreSQL database, Temporal CLI v1.10.0 and a local
+agentgateway v1.7.0 route to an actual llama.cpp model named `local-smollm2`
+(see ACP #181 for the local model setup). Use the normal `TEST_DATABASE_URL`
+and `RUNTIME_ISSUE_TEMPORAL_CLI` test settings, then run:
+
+```sh
+RUNTIME_TEMPORAL_INTEGRATION=1 RUNTIME_CODING_MODEL_TEST=1 \
+  RUNTIME_CODING_MODEL_URL=http://127.0.0.1:4000/v1/chat/completions \
+  go test -race -count=1 -v ./internal/store/postgres -run '^TestCodingWorkerRecordsFixedModelReceipt$'
+```
+
+The fixture waits for the verified Temporal start, runs a fixed synthetic
+prompt from the Worker, and retains only the response digest and output
+token count in an isolated test relation. Readback must match the exact
+Run, execution, Attempt and Turn. This test does not send Issue content,
+invoke tools, implement a durable model retry policy, or make the business
+Run terminal. Do not use this test configuration for production dispatch.
