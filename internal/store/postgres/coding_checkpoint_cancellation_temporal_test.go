@@ -11,8 +11,13 @@ import (
 
 	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/startdispatch"
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
@@ -132,14 +137,37 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	}
 	assertPersisted()
 
-	if err := c.CancelWorkflow(stepCtx, receipt.WorkflowID, dispatch.ExecutionID); err != nil {
+	// Submit the cancellation through a disposable client. The test transport
+	// boundary discards the successful ACK by tearing down the sender; the
+	// observer starts with only the original execution/request identity.
+	options := client.Options{HostPort: server.FrontendHostPort(), Namespace: client.DefaultNamespace}
+	sender, err := client.DialContext(stepCtx, options)
+	if err != nil {
 		t.Fatal(err)
 	}
+	request := &workflowservice.RequestCancelWorkflowExecutionRequest{
+		Namespace: options.Namespace,
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: receipt.WorkflowID, RunId: dispatch.ExecutionID,
+		},
+		RequestId: uuid.NewString(),
+		Identity:  "coding-cancel-ack-probe",
+	}
+	_, submitErr := sender.WorkflowService().RequestCancelWorkflowExecution(stepCtx, request)
+	sender.Close()
+	if submitErr != nil {
+		t.Fatalf("could not seed a committed cancel request: %v", submitErr)
+	}
+	observer, err := client.DialContext(stepCtx, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
 	var result startdispatch.ProbeResult
-	if err := c.GetWorkflow(stepCtx, receipt.WorkflowID, dispatch.ExecutionID).Get(stepCtx, &result); !temporal.IsCanceledError(err) {
+	if err := observer.GetWorkflow(stepCtx, receipt.WorkflowID, dispatch.ExecutionID).Get(stepCtx, &result); !temporal.IsCanceledError(err) {
 		t.Fatalf("expected Temporal cancellation, not probe success: %+v (%v)", result, err)
 	}
-	described, err := c.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, dispatch.ExecutionID)
+	described, err := observer.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, dispatch.ExecutionID)
 	if err != nil || described.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED {
 		t.Fatalf("exact Temporal execution did not close CANCELED: %v (%v)", described, err)
 	}
@@ -151,6 +179,32 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	case <-stepCtx.Done():
 		t.Fatal("Temporal closed the workflow without observed Worker cancellation")
 	}
+	// Replay the same command only against the already observed terminal
+	// execution. A closed execution may be reported as NotFound by this RPC;
+	// that error is never used as proof of cancellation.
+	_, err = observer.WorkflowService().RequestCancelWorkflowExecution(stepCtx, request)
+	var closed *serviceerror.NotFound
+	if err != nil && !errors.As(err, &closed) {
+		t.Fatalf("unexpected response replaying the same cancellation request: %v", err)
+	}
+	history := observer.GetWorkflowHistory(stepCtx, receipt.WorkflowID, dispatch.ExecutionID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var requested, canceled int
+	for history.HasNext() {
+		event, err := history.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch event.GetEventType() {
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED:
+			requested++
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED:
+			canceled++
+		}
+	}
+	if requested != 1 || canceled != 1 {
+		t.Fatalf("expected one cancellation request and one terminal event, got %d/%d", requested, canceled)
+	}
+
 	// The SRE pre-Decision cancel command must not accept a Coding checkpoint,
 	// even for a correctly bound, already canceled probe execution.
 	decisionRef := run.AcceptedDecisionRef{
@@ -171,5 +225,5 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("expected a single probe activity, got %d", got)
 	}
-	t.Log("Temporal CANCELED; Worker observed cancellation; same Coding checkpoint and business Run still QUEUED; no execution outbox entry")
+	t.Log("Temporal CANCELED after lost ACK and same-request replay; Worker observed cancellation; same Coding checkpoint and business Run still QUEUED; no execution outbox entry")
 }
