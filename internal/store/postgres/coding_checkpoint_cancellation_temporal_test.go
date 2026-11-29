@@ -107,15 +107,15 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 
 	assertPersisted := func() {
 		t.Helper()
-		var bound bool
-		var runs, delivered, attempts, turns, coding, sre, operations int
+		var bound, oneDeliveredStart bool
+		var runs, attempts, turns, coding, sre, operations int
 		var status string
 		err := pool.QueryRow(stepCtx, `SELECT EXISTS (
 			SELECT 1 FROM runtime_coding_checkpoints
 			WHERE tenant_id=$1 AND run_id=$2::uuid AND execution_id=$3::uuid
 			  AND attempt_id=$4::uuid AND turn_id=$5::uuid AND input_digest=$6
 		), (SELECT count(*) FROM runs),
-		(SELECT count(delivered_at) FROM runtime_outbox WHERE event_type='RUN_START_REQUESTED'),
+		(SELECT count(*)=1 AND count(delivered_at)=1 FROM runtime_outbox WHERE event_type='RUN_START_REQUESTED'),
 		(SELECT count(*) FROM runtime_run_attempts),
 		(SELECT count(*) FROM runtime_decision_turns),
 		(SELECT count(*) FROM runtime_coding_checkpoints),
@@ -123,11 +123,11 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		(SELECT count(*) FROM runtime_execution_outbox),
 		(SELECT status FROM runs WHERE run_id=$2::uuid)`,
 			receipt.TenantID, receipt.RunID, before.ExecutionID, before.AttemptID, before.TurnID, digest).
-			Scan(&bound, &runs, &delivered, &attempts, &turns, &coding, &sre, &operations, &status)
-		if err != nil || !bound || runs != 1 || delivered != 1 || attempts != 1 || turns != 1 ||
+			Scan(&bound, &runs, &oneDeliveredStart, &attempts, &turns, &coding, &sre, &operations, &status)
+		if err != nil || !bound || runs != 1 || !oneDeliveredStart || attempts != 1 || turns != 1 ||
 			coding != 1 || sre != 0 || operations != 0 || status != string(run.StatusQueued) {
-			t.Fatalf("unexpected durable state: bound=%t run/start/attempt/turn/coding/sre/effect=%d/%d/%d/%d/%d/%d/%d status=%s (%v)",
-				bound, runs, delivered, attempts, turns, coding, sre, operations, status, err)
+			t.Fatalf("unexpected durable state: bound=%t one_delivered_start=%t run/attempt/turn/coding/sre/effect=%d/%d/%d/%d/%d/%d status=%s (%v)",
+				bound, oneDeliveredStart, runs, attempts, turns, coding, sre, operations, status, err)
 		}
 	}
 	assertPersisted()
@@ -150,6 +150,22 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		}
 	case <-stepCtx.Done():
 		t.Fatal("Temporal closed the workflow without observed Worker cancellation")
+	}
+	// The SRE pre-Decision cancel command must not accept a Coding checkpoint,
+	// even for a correctly bound, already canceled probe execution.
+	decisionRef := run.AcceptedDecisionRef{
+		TenantID: receipt.TenantID, RunID: receipt.RunID, WorkflowID: receipt.WorkflowID,
+		RunIntentID: receipt.RunIntentID, RequestDigest: receipt.RequestDigest,
+	}
+	if err := decisionRef.Validate(); err != nil {
+		t.Fatalf("bad test binding: %v", err)
+	}
+	if err := store.CancelPreparedDecision(stepCtx, decisionRef, dispatch.ExecutionID); !errors.Is(err, run.ErrDecisionPreparationDenied) {
+		t.Fatalf("SRE cancellation path must reject Coding checkpoints: %v", err)
+	}
+	accepted, err := store.LookupIntent(stepCtx, receipt.TenantID, receipt.RunIntentID, receipt.RequestDigest)
+	if err != nil || accepted.RunID != receipt.RunID || accepted.WorkflowID != receipt.WorkflowID {
+		t.Fatalf("startup acceptance mapping changed after cancellation: %+v (%v)", accepted, err)
 	}
 	assertPersisted()
 	if got := calls.Load(); got != 1 {
