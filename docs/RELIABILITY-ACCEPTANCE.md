@@ -228,6 +228,10 @@ prompt from the Worker, and retains only the response digest and output
 token count in an isolated test relation. It kills the original Worker
 after the commit but before its Temporal acknowledgment, and verifies a
 replacement Worker reads the same receipt without sending a second request.
-Readback must match the exact Run, execution, Attempt and Turn. This test does not send Issue content,
+Readback must match the exact Run, execution, Attempt and Turn. The second
+subtest kills the Worker after the model responds, but before the receipt
+is stored. The replacement Worker returns non-retryable
+`MODEL_RECEIPT_UNKNOWN` without dispatching again or changing business
+status. This is a fixture-only stop, not a production reconciliation API. This test does not send Issue content,
 invoke tools, implement a durable model retry policy, or make the business
 Run terminal. Do not use this test configuration for production dispatch.
