@@ -9,12 +9,14 @@ import (
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 )
 
+const disposableCodingIssueFixture = `{"kind":"github.issue.fix.v1","issue_url":"https://github.com/avaargsh/tmp/issues/1","issue_snapshot_digest":"sha256:1dbe66a090f87fe6e19af59c00956346b6bfeed8907c31cfe58eb6196addfaad","target_branch":"main","experiment_baseline_sha":"c40b13960956eab74c5061e1cac8887194a70d3f","integration_baseline_sha":"c40b13960956eab74c5061e1cac8887194a70d3f","acceptance_rules_digest":"sha256:3333333333333333333333333333333333333333333333333333333333333333","budget":{"max_tokens":1000,"max_runtime_seconds":600,"max_sandbox_seconds":300}}`
+
 func TestDisposableCodingCheckpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name, input string
 		allowed     bool
 	}{
-		{"stores one immutable snapshot", `{"kind":"github.issue.fix.v1","issue_url":"https://github.com/avaargsh/tmp/issues/1","issue_snapshot_digest":"sha256:1dbe66a090f87fe6e19af59c00956346b6bfeed8907c31cfe58eb6196addfaad","target_branch":"main","experiment_baseline_sha":"c40b13960956eab74c5061e1cac8887194a70d3f","integration_baseline_sha":"c40b13960956eab74c5061e1cac8887194a70d3f","acceptance_rules_digest":"sha256:3333333333333333333333333333333333333333333333333333333333333333","budget":{"max_tokens":1000,"max_runtime_seconds":600,"max_sandbox_seconds":300}}`, true},
+		{"stores one immutable snapshot", disposableCodingIssueFixture, true},
 		{"denies ordinary SRE input without writes", `{"objective":"sre_incident_triage","service":"payments","signal":"latency"}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "internal/store/postgres/runtime_temporal_e2e_test.go"
+      - "internal/store/postgres/coding_checkpoint*_test.go"
       - "internal/store/postgres/runtime_start_outbox*"
       - "internal/store/postgres/development_start_dispatch_integration_test.go"
       - "internal/store/postgres/business_start_dispatch_integration_test.go"
@@ -66,6 +67,12 @@ jobs:
           go test -race -count=1 -v -run '^TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL$' ./internal/store/postgres | tee "${RUNNER_TEMP}/checkpoint-test.log"
           grep -Fq '=== RUN   TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL' "${RUNNER_TEMP}/checkpoint-test.log"
           grep -Fq -- '--- PASS: TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL ' "${RUNNER_TEMP}/checkpoint-test.log"
+
+      - name: Real Temporal cancellation after Coding checkpoint commit
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation$' ./internal/store/postgres | tee "${RUNNER_TEMP}/coding-cancel-test.log"
+          grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation ' "${RUNNER_TEMP}/coding-cancel-test.log"
 
       - name: Real Temporal business continuation after a wake hint
         run: |

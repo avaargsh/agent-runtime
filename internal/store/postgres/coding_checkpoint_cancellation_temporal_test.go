@@ -1,0 +1,159 @@
+package postgres_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/avaargsh/agent-runtime/internal/run"
+	"github.com/avaargsh/agent-runtime/internal/startdispatch"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+)
+
+func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T) {
+	if os.Getenv("RUNTIME_TEMPORAL_INTEGRATION") != "1" {
+		t.Skip("requires real Temporal CLI dev server and PostgreSQL")
+	}
+	pool, store := newTestStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	cmd := testIntent()
+	cmd.Input = []byte(disposableCodingIssueFixture)
+	receipt, err := store.AcceptIntentWithPrincipal(ctx, cmd, trustedSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, digest, err := run.DecodeDisposableIssueInput(cmd.Input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
+		CachedDownload: testsuite.CachedDownload{Version: "v1.10.0"},
+		ExistingPath:   os.Getenv("RUNTIME_ISSUE_TEMPORAL_CLI"),
+		DBFilename:     filepath.Join(t.TempDir(), "history.db"),
+		LogLevel:       "error",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := server.Stop(); err != nil {
+			t.Errorf("stop Temporal test server: %v", err)
+		}
+	}()
+	c := server.Client()
+	defer c.Close()
+
+	committed := make(chan startdispatch.ProbeResult, 1)
+	stopped := make(chan error, 1)
+	var calls atomic.Int32
+	w := worker.New(c, startdispatch.DevelopmentQueue, worker.Options{
+		DefaultHeartbeatThrottleInterval: 50 * time.Millisecond,
+	})
+	w.RegisterWorkflowWithOptions(startdispatch.AdmissionProbe, workflow.RegisterOptions{Name: startdispatch.DevelopmentWorkflow})
+	w.RegisterActivityWithOptions(func(ctx context.Context, input startdispatch.ProbeInput) (startdispatch.ProbeResult, error) {
+		if calls.Add(1) != 1 {
+			return startdispatch.ProbeResult{}, errors.New("unexpected second probe activity")
+		}
+		result, err := prepareCheckpointProbe(ctx, store, input)
+		if err != nil {
+			return result, err
+		}
+		committed <- result
+		// Test-only heartbeat and pause: distinguish the Worker observing cancellation
+		// from the Temporal workflow reaching a terminal status.
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				stopped <- ctx.Err()
+				return result, ctx.Err()
+			case <-tick.C:
+				activity.RecordHeartbeat(ctx)
+			}
+		}
+	}, activity.RegisterOptions{Name: "BindAdmissionProbe"})
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+
+	dispatch, err := startdispatch.DispatchOnce(ctx, store, c, "coding-cancel-probe", time.Minute, time.Millisecond)
+	if err != nil || !dispatch.Delivered || dispatch.RunID != receipt.RunID || dispatch.ExecutionID == "" {
+		t.Fatalf("dispatch did not bind the exact Temporal execution: %+v (%v)", dispatch, err)
+	}
+	stepCtx, stop := context.WithTimeout(ctx, 8*time.Second)
+	defer stop()
+	var before startdispatch.ProbeResult
+	select {
+	case before = <-committed:
+	case <-stepCtx.Done():
+		t.Fatal("probe did not commit its checkpoint")
+	}
+	if before.RunID != receipt.RunID || before.ExecutionID != dispatch.ExecutionID || before.AttemptID == "" || before.TurnID == "" {
+		t.Fatalf("unexpected checkpoint identity: %+v", before)
+	}
+
+	assertPersisted := func() {
+		t.Helper()
+		var bound bool
+		var runs, delivered, attempts, turns, coding, sre, operations int
+		var status string
+		err := pool.QueryRow(stepCtx, `SELECT EXISTS (
+			SELECT 1 FROM runtime_coding_checkpoints
+			WHERE tenant_id=$1 AND run_id=$2::uuid AND execution_id=$3::uuid
+			  AND attempt_id=$4::uuid AND turn_id=$5::uuid AND input_digest=$6
+		), (SELECT count(*) FROM runs),
+		(SELECT count(delivered_at) FROM runtime_outbox WHERE event_type='RUN_START_REQUESTED'),
+		(SELECT count(*) FROM runtime_run_attempts),
+		(SELECT count(*) FROM runtime_decision_turns),
+		(SELECT count(*) FROM runtime_coding_checkpoints),
+		(SELECT count(*) FROM runtime_decision_checkpoints),
+		(SELECT count(*) FROM runtime_execution_outbox),
+		(SELECT status FROM runs WHERE run_id=$2::uuid)`,
+			receipt.TenantID, receipt.RunID, before.ExecutionID, before.AttemptID, before.TurnID, digest).
+			Scan(&bound, &runs, &delivered, &attempts, &turns, &coding, &sre, &operations, &status)
+		if err != nil || !bound || runs != 1 || delivered != 1 || attempts != 1 || turns != 1 ||
+			coding != 1 || sre != 0 || operations != 0 || status != string(run.StatusQueued) {
+			t.Fatalf("unexpected durable state: bound=%t run/start/attempt/turn/coding/sre/effect=%d/%d/%d/%d/%d/%d/%d status=%s (%v)",
+				bound, runs, delivered, attempts, turns, coding, sre, operations, status, err)
+		}
+	}
+	assertPersisted()
+
+	if err := c.CancelWorkflow(stepCtx, receipt.WorkflowID, dispatch.ExecutionID); err != nil {
+		t.Fatal(err)
+	}
+	var result startdispatch.ProbeResult
+	if err := c.GetWorkflow(stepCtx, receipt.WorkflowID, dispatch.ExecutionID).Get(stepCtx, &result); !temporal.IsCanceledError(err) {
+		t.Fatalf("expected Temporal cancellation, not probe success: %+v (%v)", result, err)
+	}
+	described, err := c.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, dispatch.ExecutionID)
+	if err != nil || described.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED {
+		t.Fatalf("exact Temporal execution did not close CANCELED: %v (%v)", described, err)
+	}
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Worker did not observe cancellation: %v", err)
+		}
+	case <-stepCtx.Done():
+		t.Fatal("Temporal closed the workflow without observed Worker cancellation")
+	}
+	assertPersisted()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected a single probe activity, got %d", got)
+	}
+	t.Log("Temporal CANCELED; Worker observed cancellation; same Coding checkpoint and business Run still QUEUED; no execution outbox entry")
+}
