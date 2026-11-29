@@ -10,14 +10,20 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/avaargsh/agent-runtime/internal/startdispatch"
+	"github.com/avaargsh/agent-runtime/internal/store/postgres"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -29,15 +35,9 @@ func TestCodingWorkerRecordsFixedModelReceipt(t *testing.T) {
 	if os.Getenv("RUNTIME_TEMPORAL_INTEGRATION") != "1" || os.Getenv("RUNTIME_CODING_MODEL_TEST") != "1" {
 		t.Skip("requires explicitly provisioned local PostgreSQL, Temporal and Gateway model")
 	}
-	endpoint, err := url.Parse(os.Getenv("RUNTIME_CODING_MODEL_URL"))
-	if err != nil || endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" ||
-		endpoint.User != nil || endpoint.Opaque != "" || endpoint.RawPath != "" || endpoint.RawQuery != "" ||
-		endpoint.ForceQuery || strings.Contains(endpoint.String(), "#") || endpoint.Path != "/v1/chat/completions" {
+	endpoint := os.Getenv("RUNTIME_CODING_MODEL_URL")
+	if !validFixedModelEndpoint(endpoint) {
 		t.Fatal("only the fixed loopback chat-completions endpoint is allowed")
-	}
-	port, err := strconv.Atoi(endpoint.Port())
-	if err != nil || port < 1 || port > 65535 {
-		t.Fatal("invalid loopback port")
 	}
 	pool, store := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -56,6 +56,9 @@ func TestCodingWorkerRecordsFixedModelReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := pool.Exec(ctx, `CREATE TABLE fixture_worker_model_requests (run_id uuid PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
 	server, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
 		CachedDownload: testsuite.CachedDownload{Version: "v1.10.0"},
 		ExistingPath:   os.Getenv("RUNTIME_ISSUE_TEMPORAL_CLI"),
@@ -68,42 +71,68 @@ func TestCodingWorkerRecordsFixedModelReceipt(t *testing.T) {
 	c := server.Client()
 	defer c.Close()
 
-	verified := make(chan startdispatch.Result, 1)
-	w := worker.New(c, startdispatch.DevelopmentQueue, worker.Options{})
-	w.RegisterWorkflowWithOptions(startdispatch.AdmissionProbe, workflow.RegisterOptions{Name: startdispatch.DevelopmentWorkflow})
-	w.RegisterActivityWithOptions(func(ctx context.Context, input startdispatch.ProbeInput) (startdispatch.ProbeResult, error) {
-		checkpoint, err := prepareCheckpointProbe(ctx, store, input)
-		if err != nil {
-			return checkpoint, err
-		}
-		var bound startdispatch.Result
-		select {
-		case bound = <-verified:
-		case <-ctx.Done():
-			return checkpoint, ctx.Err()
-		}
-		if !bound.Delivered || checkpoint.RunID != bound.RunID || checkpoint.ExecutionID != bound.ExecutionID {
-			return checkpoint, errors.New("fixed model fixture did not receive the verified start binding")
-		}
-		digest, tokens, err := callFixedLocalModel(ctx, endpoint.String())
-		if err != nil {
-			return checkpoint, err
-		}
-		_, err = pool.Exec(ctx, `INSERT INTO fixture_worker_model_receipts
-			(run_id,execution_id,output_sha256,output_tokens) VALUES ($1::uuid,$2::uuid,$3,$4)`,
-			checkpoint.RunID, checkpoint.ExecutionID, digest, tokens)
-		return checkpoint, err
-	}, activity.RegisterOptions{Name: "BindAdmissionProbe"})
-	if err := w.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer w.Stop()
-
 	bound, err := startdispatch.DispatchOnce(ctx, store, c, "coding-model-probe", time.Minute, time.Millisecond)
 	if err != nil || !bound.Delivered || bound.RunID != receipt.RunID || bound.ExecutionID == "" {
 		t.Fatalf("start was not verified: %+v (%v)", bound, err)
 	}
-	verified <- bound
+	marker := filepath.Join(t.TempDir(), "model-receipt-committed")
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCodingModelWorkerChild$")
+	child.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"RUNTIME_MODEL_WORKER_CHILD=1",
+		"TEST_DATABASE_URL=" + os.Getenv("TEST_DATABASE_URL"),
+		"RUNTIME_MODEL_SCHEMA=" + pool.Config().ConnConfig.RuntimeParams["search_path"],
+		"RUNTIME_MODEL_TEMPORAL=" + server.FrontendHostPort(),
+		"RUNTIME_MODEL_ENDPOINT=" + endpoint,
+		"RUNTIME_MODEL_RUN_ID=" + bound.RunID,
+		"RUNTIME_MODEL_EXECUTION_ID=" + bound.ExecutionID,
+		"RUNTIME_MODEL_MARKER=" + marker,
+	}
+	child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	defer child.Process.Kill()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+waitForCommit:
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("first Worker exited before model receipt was visible: %v", err)
+		case <-ctx.Done():
+			t.Fatal("model receipt was not committed")
+		case <-tick.C:
+			if _, err := os.Stat(marker); err == nil {
+				break waitForCommit
+			}
+		}
+	}
+	var committedHash string
+	var committedTokens int
+	err = pool.QueryRow(ctx, `SELECT output_sha256,output_tokens FROM fixture_worker_model_receipts
+		WHERE run_id=$1::uuid AND execution_id=$2::uuid`, bound.RunID, bound.ExecutionID).Scan(&committedHash, &committedTokens)
+	if err != nil || len(committedHash) != 64 || committedTokens <= 0 {
+		t.Fatalf("model receipt marker preceded a valid database commit: %v", err)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	var killed *exec.ExitError
+	if err := <-done; !errors.As(err, &killed) {
+		t.Fatalf("expected killed Worker, got %v", err)
+	}
+	status, ok := killed.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("expected actual SIGKILL: %v", killed)
+	}
+	w := newCodingModelWorker(c, pool, postgres.New(pool), bound, endpoint, "")
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
 	var completed startdispatch.ProbeResult
 	if err := c.GetWorkflow(ctx, receipt.WorkflowID, bound.ExecutionID).Get(ctx, &completed); err != nil {
 		t.Fatal(err)
@@ -113,24 +142,124 @@ func TestCodingWorkerRecordsFixedModelReceipt(t *testing.T) {
 		t.Fatalf("fixture completion binding changed: %+v", completed)
 	}
 	var hash, state string
-	var tokens, count, effects int
+	var tokens, count, effects, requested int
 	err = pool.QueryRow(ctx, `
 		SELECT f.output_sha256,f.output_tokens,r.status,
 		  (SELECT count(*) FROM fixture_worker_model_receipts),
-		  (SELECT count(*) FROM runtime_execution_outbox)
+		  (SELECT count(*) FROM runtime_execution_outbox),
+          (SELECT count(*) FROM fixture_worker_model_requests)
 		FROM fixture_worker_model_receipts f JOIN runs r ON r.run_id=f.run_id
 		JOIN runtime_coding_checkpoints cp ON cp.run_id=f.run_id AND cp.execution_id=f.execution_id
 		WHERE f.run_id=$1::uuid AND f.execution_id=$2::uuid
 		  AND cp.attempt_id=$3::uuid AND cp.turn_id=$4::uuid`,
-		completed.RunID, completed.ExecutionID, completed.AttemptID, completed.TurnID).Scan(&hash, &tokens, &state, &count, &effects)
-	if err != nil || len(hash) != 64 || tokens <= 0 || state != "QUEUED" || count != 1 || effects != 0 {
-		t.Fatalf("unexpected model receipt or side-effect state: hash=%q tokens=%d state=%s count=%d effects=%d (%v)",
-			hash, tokens, state, count, effects, err)
+		completed.RunID, completed.ExecutionID, completed.AttemptID, completed.TurnID).Scan(&hash, &tokens, &state, &count, &effects, &requested)
+	if err != nil || hash != committedHash || tokens != committedTokens || state != "QUEUED" || count != 1 || effects != 0 || requested != 1 {
+		t.Fatalf("unexpected model receipt or side-effect state: hash=%q tokens=%d state=%s count=%d effects=%d requested=%d (%v)",
+			hash, tokens, state, count, effects, requested, err)
 	}
-	t.Logf("Real Worker produced one durable fixture model receipt (%d generated tokens); business Run remains QUEUED.", tokens)
+	t.Logf("Replacement Worker reused one durable fixture model receipt (%d generated tokens); business Run remains QUEUED.", tokens)
+}
+
+func newCodingModelWorker(c client.Client, pool *pgxpool.Pool, store *postgres.Store, bound startdispatch.Result, endpoint, marker string) worker.Worker {
+	w := worker.New(c, startdispatch.DevelopmentQueue, worker.Options{})
+	w.RegisterWorkflowWithOptions(startdispatch.AdmissionProbe, workflow.RegisterOptions{Name: startdispatch.DevelopmentWorkflow})
+	w.RegisterActivityWithOptions(func(ctx context.Context, input startdispatch.ProbeInput) (startdispatch.ProbeResult, error) {
+		checkpoint, err := prepareCheckpointProbe(ctx, store, input)
+		if err != nil {
+			return checkpoint, err
+		}
+		if !bound.Delivered || checkpoint.RunID != bound.RunID || checkpoint.ExecutionID != bound.ExecutionID {
+			return checkpoint, errors.New("fixed model fixture did not receive the verified start binding")
+		}
+		var existingExecution string
+		err = pool.QueryRow(ctx, `SELECT execution_id::text FROM fixture_worker_model_receipts
+			WHERE run_id=$1::uuid`, checkpoint.RunID).Scan(&existingExecution)
+		if err == nil {
+			if existingExecution != checkpoint.ExecutionID {
+				return checkpoint, errors.New("prior model receipt belongs to another execution")
+			}
+			return checkpoint, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return checkpoint, err
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO fixture_worker_model_requests (run_id) VALUES ($1::uuid)`, checkpoint.RunID); err != nil {
+			return checkpoint, err
+		}
+		digest, tokens, err := callFixedLocalModel(ctx, endpoint)
+		if err != nil {
+			return checkpoint, err
+		}
+		_, err = pool.Exec(ctx, `INSERT INTO fixture_worker_model_receipts
+			(run_id,execution_id,output_sha256,output_tokens) VALUES ($1::uuid,$2::uuid,$3,$4)`,
+			checkpoint.RunID, checkpoint.ExecutionID, digest, tokens)
+		if err != nil || marker == "" {
+			return checkpoint, err
+		}
+		if err := os.WriteFile(marker, []byte("committed"), 0600); err != nil {
+			return checkpoint, err
+		}
+		<-ctx.Done() // Withhold the activity ACK until the first process is killed.
+		return checkpoint, ctx.Err()
+	}, activity.RegisterOptions{Name: "BindAdmissionProbe"})
+	return w
+}
+
+func TestCodingModelWorkerChild(t *testing.T) {
+	if os.Getenv("RUNTIME_MODEL_WORKER_CHILD") != "1" {
+		t.Skip("subprocess only")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil || cfg.ConnConfig.Host != "127.0.0.1" {
+		t.Fatal("model child requires the disposable loopback database")
+	}
+	schema := os.Getenv("RUNTIME_MODEL_SCHEMA")
+	if !strings.HasPrefix(schema, "test_runtime_") {
+		t.Fatal("model child requires the isolated parent test schema")
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	temporalAddress := os.Getenv("RUNTIME_MODEL_TEMPORAL")
+	marker := os.Getenv("RUNTIME_MODEL_MARKER")
+	if !strings.HasPrefix(temporalAddress, "127.0.0.1:") || !filepath.IsAbs(marker) {
+		t.Fatal("model child requires the local Temporal server and a private marker path")
+	}
+	c, err := client.DialContext(ctx, client.Options{HostPort: temporalAddress})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	bound := startdispatch.Result{Delivered: true, RunID: os.Getenv("RUNTIME_MODEL_RUN_ID"), ExecutionID: os.Getenv("RUNTIME_MODEL_EXECUTION_ID")}
+	w := newCodingModelWorker(c, pool, postgres.New(pool), bound, os.Getenv("RUNTIME_MODEL_ENDPOINT"), marker)
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	<-ctx.Done()
+	t.Fatal("model Worker was not killed")
+}
+
+func validFixedModelEndpoint(value string) bool {
+	endpoint, err := url.Parse(value)
+	if err != nil || endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" ||
+		endpoint.User != nil || endpoint.Opaque != "" || endpoint.RawPath != "" || endpoint.RawQuery != "" ||
+		endpoint.ForceQuery || strings.Contains(value, "#") || endpoint.Path != "/v1/chat/completions" {
+		return false
+	}
+	port, err := strconv.Atoi(endpoint.Port())
+	return err == nil && port >= 1 && port <= 65535
 }
 
 func callFixedLocalModel(ctx context.Context, endpoint string) (string, int, error) {
+	if !validFixedModelEndpoint(endpoint) {
+		return "", 0, errors.New("refusing a non-fixture model endpoint")
+	}
 	const payload = `{"model":"local-smollm2","messages":[{"role":"user","content":"Write a short greeting."}],"max_tokens":24,"temperature":0}`
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(payload))
 	if err != nil {

@@ -225,7 +225,9 @@ RUNTIME_TEMPORAL_INTEGRATION=1 RUNTIME_CODING_MODEL_TEST=1 \
 
 The fixture waits for the verified Temporal start, runs a fixed synthetic
 prompt from the Worker, and retains only the response digest and output
-token count in an isolated test relation. Readback must match the exact
-Run, execution, Attempt and Turn. This test does not send Issue content,
+token count in an isolated test relation. It kills the original Worker
+after the commit but before its Temporal acknowledgment, and verifies a
+replacement Worker reads the same receipt without sending a second request.
+Readback must match the exact Run, execution, Attempt and Turn. This test does not send Issue content,
 invoke tools, implement a durable model retry policy, or make the business
 Run terminal. Do not use this test configuration for production dispatch.
