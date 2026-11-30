@@ -91,10 +91,6 @@ func runCodingWorkerCrashFixture(t *testing.T, endpoint string, beforeReceipt bo
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The request fence remains test-only. Receipts use the v20 Runtime store.
-	if _, err := pool.Exec(ctx, `CREATE TABLE fixture_worker_model_requests (run_id uuid PRIMARY KEY, execution_id uuid NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
 	server, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
 		CachedDownload: testsuite.CachedDownload{Version: "v1.10.0"},
 		ExistingPath:   os.Getenv("RUNTIME_ISSUE_TEMPORAL_CLI"),
@@ -173,7 +169,7 @@ waitForCommit:
 	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("expected actual SIGKILL: %v", killed)
 	}
-	w := newCodingModelWorker(c, pool, postgres.New(pool), bound, endpoint, "", false)
+	w := newCodingModelWorker(c, postgres.New(pool), bound, endpoint, "", false)
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +185,7 @@ waitForCommit:
 		var recorded, attempted, checkpoints, effects int
 		err := pool.QueryRow(ctx, `SELECT status,
 		  (SELECT count(*) FROM runtime_coding_model_receipts),
-		  (SELECT count(*) FROM fixture_worker_model_requests WHERE run_id=$1::uuid AND execution_id=$2::uuid),
+		  (SELECT count(*) FROM runtime_coding_model_requests m JOIN runtime_coding_checkpoints cp USING (run_id) WHERE m.run_id=$1::uuid AND cp.execution_id=$2::uuid),
 		  (SELECT count(*) FROM runtime_coding_checkpoints WHERE run_id=$1::uuid AND execution_id=$2::uuid),
 		  (SELECT count(*) FROM runtime_execution_outbox)
 		  FROM runs WHERE run_id=$1::uuid`, bound.RunID, bound.ExecutionID).
@@ -215,7 +211,7 @@ waitForCommit:
 		SELECT f.output_sha256,f.output_tokens,f.recorded_at,r.status,
 		  (SELECT count(*) FROM runtime_coding_model_receipts),
 		  (SELECT count(*) FROM runtime_execution_outbox),
-		  (SELECT count(*) FROM fixture_worker_model_requests)
+		  (SELECT count(*) FROM runtime_coding_model_requests)
 		FROM runtime_coding_model_receipts f JOIN runs r ON r.run_id=f.run_id
 		JOIN runtime_coding_checkpoints cp ON cp.run_id=f.run_id
 		WHERE f.run_id=$1::uuid AND cp.execution_id=$2::uuid
@@ -228,7 +224,7 @@ waitForCommit:
 	t.Logf("Replacement Worker reused one durable v20 model receipt (%d generated tokens); business Run remains QUEUED.", tokens)
 }
 
-func newCodingModelWorker(c client.Client, pool *pgxpool.Pool, store *postgres.Store, bound startdispatch.Result, endpoint, marker string, beforeReceipt bool) worker.Worker {
+func newCodingModelWorker(c client.Client, store *postgres.Store, bound startdispatch.Result, endpoint, marker string, beforeReceipt bool) worker.Worker {
 	w := worker.New(c, startdispatch.DevelopmentQueue, worker.Options{})
 	w.RegisterWorkflowWithOptions(startdispatch.AdmissionProbe, workflow.RegisterOptions{Name: startdispatch.DevelopmentWorkflow})
 	w.RegisterActivityWithOptions(func(ctx context.Context, input startdispatch.ProbeInput) (startdispatch.ProbeResult, error) {
@@ -256,17 +252,18 @@ func newCodingModelWorker(c client.Client, pool *pgxpool.Pool, store *postgres.S
 		if !errors.Is(err, postgres.ErrModelReceiptAbsent) {
 			return checkpoint, err
 		}
-		// Exact-binding absence alone cannot authorize dispatch. The isolated
-		// fixture's original exclusive request fence must also allow its
-		// fixed call; denied or unavailable observations never reach it.
-		started, err := pool.Exec(ctx, `INSERT INTO fixture_worker_model_requests (run_id,execution_id)
-			SELECT $1::uuid,$2::uuid
-			WHERE NOT EXISTS (SELECT 1 FROM runtime_coding_model_receipts WHERE run_id=$1::uuid)
-			ON CONFLICT (run_id) DO NOTHING`, checkpoint.RunID, checkpoint.ExecutionID)
+		// The existing opt-in fixture requires a committed one-shot marker.
+		// It is not a permission grant. Denied reads never reach this path.
+		reserved, err := store.ReserveDisposableModelObservation(ctx, full)
 		if err != nil {
 			return checkpoint, err
 		}
-		if started.RowsAffected() != 1 {
+		if !reserved {
+			if _, err := store.ReadDisposableModelReceipt(ctx, full); err == nil {
+				return checkpoint, nil
+			} else if !errors.Is(err, postgres.ErrModelReceiptAbsent) {
+				return checkpoint, err
+			}
 			// A prior dispatch exists without a durable receipt. A missing row is
 			// not proof the external provider did nothing. Do not invoke it again.
 			return checkpoint, temporal.NewNonRetryableApplicationError(
@@ -327,7 +324,7 @@ func TestCodingModelWorkerChild(t *testing.T) {
 	}
 	defer c.Close()
 	bound := startdispatch.Result{Delivered: true, RunID: os.Getenv("RUNTIME_MODEL_RUN_ID"), ExecutionID: os.Getenv("RUNTIME_MODEL_EXECUTION_ID")}
-	w := newCodingModelWorker(c, pool, postgres.New(pool), bound, os.Getenv("RUNTIME_MODEL_ENDPOINT"), marker, os.Getenv("RUNTIME_MODEL_BEFORE_RECEIPT") == "true")
+	w := newCodingModelWorker(c, postgres.New(pool), bound, os.Getenv("RUNTIME_MODEL_ENDPOINT"), marker, os.Getenv("RUNTIME_MODEL_BEFORE_RECEIPT") == "true")
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}

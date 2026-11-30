@@ -14,6 +14,14 @@ func TestCodingMigrationRejectsDisabledImmutableTriggers(t *testing.T) {
 		name, ddl string
 	}{
 		{
+			name: "model request update and delete",
+			ddl:  "ALTER TABLE runtime_coding_model_requests DISABLE TRIGGER runtime_coding_model_request_no_mutation",
+		},
+		{
+			name: "model request truncate",
+			ddl:  "ALTER TABLE runtime_coding_model_requests DISABLE TRIGGER runtime_coding_model_request_no_truncate",
+		},
+		{
 			name: "model receipt update and delete",
 			ddl:  "ALTER TABLE runtime_coding_model_receipts DISABLE TRIGGER runtime_coding_model_receipt_no_mutation",
 		},
@@ -61,6 +69,13 @@ func TestCodingMigrationRejectsStructuralDrift(t *testing.T) {
 		name string
 		ddl  []string
 	}{
+		{
+			name: "model request weakened profile CHECK",
+			ddl: []string{
+				"ALTER TABLE runtime_coding_model_requests DROP CONSTRAINT runtime_coding_model_requests_request_profile_check",
+				"ALTER TABLE runtime_coding_model_requests ADD CONSTRAINT runtime_coding_model_requests_request_profile_check CHECK (TRUE)",
+			},
+		},
 		{
 			name: "model receipt weakened token CHECK",
 			ddl: []string{

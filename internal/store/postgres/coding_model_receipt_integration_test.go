@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,6 +71,9 @@ func TestDisposableModelReceipt(t *testing.T) {
 		t.Fatalf("receipt: %+v (%v)", first, err)
 	}
 	reopened := postgres.New(pool)
+	if reserved, err := reopened.ReserveDisposableModelObservation(ctx, cp); err != nil || reserved {
+		t.Fatalf("legacy receipt must block a new reservation: %t (%v)", reserved, err)
+	}
 	got, err := reopened.ReadDisposableModelReceipt(ctx, cp)
 	if err != nil || got != first {
 		t.Fatalf("reopened receipt: %+v (%v)", got, err)
@@ -88,5 +93,81 @@ func TestDisposableModelReceipt(t *testing.T) {
 	err = pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runtime_coding_model_receipts), (SELECT count(*) FROM runtime_execution_outbox), status FROM runs WHERE run_id=$1::uuid", ref.RunID).Scan(&count, &effects, &status)
 	if err != nil || count != 1 || effects != 0 || status != "QUEUED" {
 		t.Fatalf("unexpected receipt/Run/effect state: %d/%d/%s (%v)", count, effects, status, err)
+	}
+}
+
+func TestDisposableModelObservationReservation(t *testing.T) {
+	pool, store := newTestStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := testIntent()
+	cmd.Input = []byte(disposableCodingIssueFixture)
+	accepted, err := store.AcceptIntentWithPrincipal(ctx, cmd, trustedSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := store.PrepareDisposableCoding(ctx, run.AcceptedCodingRef{
+		TenantID: accepted.TenantID, RunID: accepted.RunID, WorkflowID: accepted.WorkflowID,
+		RunIntentID: accepted.RunIntentID, RequestDigest: accepted.RequestDigest,
+	}, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reserved, err := store.ReserveDisposableModelObservation(ctx, cp); reserved || !errors.Is(err, postgres.ErrModelReceiptDenied) {
+		t.Fatalf("unverified start reserved: %t (%v)", reserved, err)
+	}
+	lease, found, err := store.ClaimRuntimeStart(ctx, "model-reservation-fixture", time.Minute)
+	if err != nil || !found || lease.RunID != cp.RunID {
+		t.Fatalf("claim fixture: %+v (%v)", lease, err)
+	}
+	if err := store.AcknowledgeRuntimeStart(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	wrong := cp
+	wrong.TurnID = uuid.NewString()
+	if reserved, err := store.ReserveDisposableModelObservation(ctx, wrong); reserved || !errors.Is(err, postgres.ErrModelReceiptDenied) {
+		t.Fatalf("wrong binding reserved: %t (%v)", reserved, err)
+	}
+	var granted atomic.Int32
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reserved, err := postgres.New(pool).ReserveDisposableModelObservation(ctx, cp)
+			if err != nil {
+				t.Errorf("concurrent reservation: %v", err)
+				return
+			}
+			if reserved {
+				granted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if granted.Load() != 1 {
+		t.Fatalf("expected exactly one new reservation, got %d", granted.Load())
+	}
+	if reserved, err := postgres.New(pool).ReserveDisposableModelObservation(ctx, cp); err != nil || reserved {
+		t.Fatalf("reopened reservation must not grant again: %t (%v)", reserved, err)
+	}
+	if _, err := store.ReadDisposableModelReceipt(ctx, cp); !errors.Is(err, postgres.ErrModelReceiptAbsent) {
+		t.Fatalf("reservation alone must not create a receipt: %v", err)
+	}
+	for _, statement := range []string{
+		"UPDATE runtime_coding_model_requests SET request_profile=request_profile",
+		"DELETE FROM runtime_coding_model_requests",
+		"TRUNCATE runtime_coding_model_requests",
+	} {
+		if _, err := pool.Exec(ctx, statement); err == nil {
+			t.Fatalf("immutable reservation accepted mutation: %s", statement)
+		}
+	}
+	var requests, receipts, effects int
+	var state string
+	err = pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runtime_coding_model_requests), (SELECT count(*) FROM runtime_coding_model_receipts), (SELECT count(*) FROM runtime_execution_outbox), status FROM runs WHERE run_id=$1::uuid", cp.RunID).
+		Scan(&requests, &receipts, &effects, &state)
+	if err != nil || requests != 1 || receipts != 0 || effects != 0 || state != "QUEUED" {
+		t.Fatalf("reservation changed outcome: %d/%d/%d/%s (%v)", requests, receipts, effects, state, err)
 	}
 }

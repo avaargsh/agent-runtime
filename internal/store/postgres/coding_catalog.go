@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// verifyCodingStructure attests the v17-v20 immutable Coding facts after
+// verifyCodingStructure attests the v17-v21 immutable Coding facts after
 // migration, even when their migration ledger entries already exist. It
 // detects accidental/unauthorized DDL drift; a privileged DDL owner still
 // remains outside this runtime's trust boundary.
@@ -91,6 +91,21 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 			keys: []key{
 				{"runtime_coding_model_receipts_pkey", "p", "run_id", "", ""},
 				{"runtime_coding_model_receipts_run_id_fkey", "f", "run_id", "runtime_coding_checkpoints", "run_id"},
+			},
+		},
+		{
+			table: "runtime_coding_model_requests",
+			columns: []column{
+				{"run_id", "uuid", ""},
+				{"request_profile", "text", ""},
+				{"recorded_at", "timestamp with time zone", "clock_timestamp()"},
+			},
+			checks: []check{
+				{"runtime_coding_model_requests_request_profile_check", []string{"request_profile='fixed-greeting/v1'"}},
+			},
+			keys: []key{
+				{"runtime_coding_model_requests_pkey", "p", "run_id", "", ""},
+				{"runtime_coding_model_requests_run_id_fkey", "f", "run_id", "runtime_coding_checkpoints", "run_id"},
 			},
 		},
 	}
