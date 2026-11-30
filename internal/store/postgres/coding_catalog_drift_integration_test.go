@@ -43,7 +43,6 @@ func TestCodingMigrationRejectsDisabledImmutableTriggers(t *testing.T) {
 	}
 }
 
-
 // A previously applied v17-v19 ledger must not conceal weakened identity,
 // uniqueness, CHECK or typed columns. These cases begin with a freshly
 // migrated disposable schema and deliberately mutate one PostgreSQL catalog
