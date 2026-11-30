@@ -30,7 +30,7 @@ func TestSafeSpanExporterSuppressesRemoteErrorText(t *testing.T) {
 	const canary = "synthetic-credential-never-log"
 	raw := &unsafeErrorExporter{
 		exportErr:   status.Error(codes.Unauthenticated, "Bearer "+canary),
-		shutdownErr: errors.New("private endpoint "+canary),
+		shutdownErr: errors.New("private endpoint " + canary),
 	}
 	e := safeSpanExporter{next: raw}
 	for _, tc := range []struct {
