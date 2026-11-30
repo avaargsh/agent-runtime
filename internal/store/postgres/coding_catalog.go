@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// verifyCodingStructure attests the v17-v19 immutable Coding facts after
+// verifyCodingStructure attests the v17-v20 immutable Coding facts after
 // migration, even when their migration ledger entries already exist. It
 // detects accidental/unauthorized DDL drift; a privileged DDL owner still
 // remains outside this runtime's trust boundary.
@@ -74,6 +74,23 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 				// v19 intentionally replaces the v18 checkpoint FK: requests may
 				// precede the first checkpoint but must still bind a real Run.
 				{"runtime_coding_cancel_requests_run_id_fkey", "f", "run_id", "runs", "run_id"},
+			},
+		},
+		{
+			table: "runtime_coding_model_receipts",
+			columns: []column{
+				{"run_id", "uuid", ""},
+				{"output_sha256", "text", ""},
+				{"output_tokens", "integer", ""},
+				{"recorded_at", "timestamp with time zone", "clock_timestamp()"},
+			},
+			checks: []check{
+				{"runtime_coding_model_receipts_output_sha256_check", []string{"output_sha256~'^[0-9a-f]{64}$'"}},
+				{"runtime_coding_model_receipts_output_tokens_check", []string{"output_tokens>=1ANDoutput_tokens<=24", "output_tokensBETWEEN1AND24"}},
+			},
+			keys: []key{
+				{"runtime_coding_model_receipts_pkey", "p", "run_id", "", ""},
+				{"runtime_coding_model_receipts_run_id_fkey", "f", "run_id", "runtime_coding_checkpoints", "run_id"},
 			},
 		},
 	}

@@ -1,0 +1,127 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"time"
+
+	"github.com/avaargsh/agent-runtime/internal/run"
+	"github.com/jackc/pgx/v5"
+)
+
+var ErrModelReceiptDenied = errors.New("disposable model receipt denied or not recorded")
+
+var modelOutputDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ModelReceipt stores an observed fixed-model output digest and token count.
+// It is not provider attestation, dispatch authorization, or a Run outcome.
+type ModelReceipt struct {
+	OutputSHA256 string
+	OutputTokens int
+	RecordedAt   time.Time
+}
+
+func validModelCheckpoint(cp run.CodingCheckpoint) bool {
+	return cp.AcceptedCodingRef.Validate() == nil && canonicalCancelID(cp.ExecutionID) &&
+		canonicalCancelID(cp.AttemptID) && canonicalCancelID(cp.TurnID)
+}
+
+func modelReceiptArgs(cp run.CodingCheckpoint) []any {
+	return []any{cp.TenantID, cp.RunID, cp.WorkflowID, cp.RunIntentID, cp.RequestDigest,
+		cp.ExecutionID, cp.AttemptID, cp.TurnID, cp.InputDigest, cp.PolicyRevision, cp.ConfigDigest}
+}
+
+func (s *Store) modelReceiptRelations() (string, string, string, string, error) {
+	runs, _, outbox, err := s.runIntentRelations()
+	if err != nil {
+		return "", "", "", "", run.ErrRepositoryUnavailable
+	}
+	checkpoints, _ := s.codingCancelRelations()
+	schema := s.pool.Config().ConnConfig.RuntimeParams["search_path"]
+	if schema == "" {
+		schema = "public"
+	}
+	return runs, outbox, checkpoints, pgx.Identifier{schema, "runtime_coding_model_receipts"}.Sanitize(), nil
+}
+
+// The immutable checkpoint carries the full receipt identity. A delivered
+// start is a prerequisite for this observation, never permission to dispatch.
+const modelReceiptBinding = `
+	c.tenant_id=$1 AND c.run_id=$2::uuid AND c.workflow_id=$3
+	AND c.run_intent_id=$4::uuid AND c.request_digest=$5 AND c.execution_id=$6::uuid
+	AND c.attempt_id=$7::uuid AND c.turn_id=$8::uuid AND c.input_digest=$9
+	AND c.policy_revision=$10 AND c.config_digest=$11
+	AND EXISTS (SELECT 1 FROM %s o WHERE o.aggregate_id=c.run_id
+	  AND o.tenant_id=c.tenant_id AND o.event_type='RUN_START_REQUESTED'
+	  AND o.delivered_at IS NOT NULL)
+`
+
+// RecordDisposableModelReceipt records only an observation supplied by a
+// trusted internal caller. The fixed fixture has a 24-token output limit.
+// No network request, business state change or protected effect occurs.
+func (s *Store) RecordDisposableModelReceipt(ctx context.Context, cp run.CodingCheckpoint, digest string, tokens int) (ModelReceipt, error) {
+	if !validModelCheckpoint(cp) || !modelOutputDigest.MatchString(digest) || tokens < 1 || tokens > 24 {
+		return ModelReceipt{}, ErrModelReceiptDenied
+	}
+	runs, outbox, checkpoints, receipts, err := s.modelReceiptRelations()
+	if err != nil {
+		return ModelReceipt{}, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ModelReceipt{}, run.ErrRepositoryUnavailable
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	binding := fmt.Sprintf(modelReceiptBinding, outbox)
+	_, err = tx.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s (run_id, output_sha256, output_tokens)
+		SELECT c.run_id, $12, $13 FROM %s c
+		JOIN %s r ON r.tenant_id=c.tenant_id AND r.run_id=c.run_id
+		WHERE %s AND r.status='QUEUED' FOR SHARE OF r
+		ON CONFLICT (run_id) DO NOTHING
+	`, receipts, checkpoints, runs, binding), append(modelReceiptArgs(cp), digest, tokens)...)
+	if err != nil {
+		return ModelReceipt{}, run.ErrRepositoryUnavailable
+	}
+	got, err := readModelReceipt(ctx, tx, checkpoints, receipts, binding, cp)
+	if err != nil {
+		return ModelReceipt{}, err
+	}
+	if got.OutputSHA256 != digest || got.OutputTokens != tokens {
+		return ModelReceipt{}, ErrModelReceiptDenied
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ModelReceipt{}, run.ErrRepositoryUnavailable
+	}
+	return got, nil
+}
+
+// ReadDisposableModelReceipt replays the exact immutable observation without
+// a provider request. Absence never means the provider did not execute.
+func (s *Store) ReadDisposableModelReceipt(ctx context.Context, cp run.CodingCheckpoint) (ModelReceipt, error) {
+	if !validModelCheckpoint(cp) {
+		return ModelReceipt{}, ErrModelReceiptDenied
+	}
+	_, outbox, checkpoints, receipts, err := s.modelReceiptRelations()
+	if err != nil {
+		return ModelReceipt{}, err
+	}
+	return readModelReceipt(ctx, s.pool, checkpoints, receipts, fmt.Sprintf(modelReceiptBinding, outbox), cp)
+}
+
+func readModelReceipt(ctx context.Context, q checkpointQueryer, checkpoints, receipts, binding string, cp run.CodingCheckpoint) (ModelReceipt, error) {
+	var got ModelReceipt
+	err := q.QueryRow(ctx, fmt.Sprintf(`
+		SELECT m.output_sha256, m.output_tokens, m.recorded_at
+		FROM %s m JOIN %s c USING (run_id) WHERE %s
+	`, receipts, checkpoints, binding), modelReceiptArgs(cp)...).Scan(&got.OutputSHA256, &got.OutputTokens, &got.RecordedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ModelReceipt{}, ErrModelReceiptDenied
+	}
+	if err != nil || !modelOutputDigest.MatchString(got.OutputSHA256) || got.OutputTokens < 1 || got.OutputTokens > 24 || got.RecordedAt.IsZero() {
+		return ModelReceipt{}, run.ErrRepositoryUnavailable
+	}
+	return got, nil
+}

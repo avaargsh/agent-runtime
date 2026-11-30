@@ -106,6 +106,8 @@ func TestSecurityAuditTruncateGuardUpgradesPreviouslyAppliedV4(t *testing.T) {
 
 	// Reproduce a database genuinely stopped at v4 by removing later schema and ledger entries.
 	for _, sql := range []string{
+		"DROP TABLE runtime_coding_model_receipts",
+		"DELETE FROM runtime_schema_migrations WHERE version = 20",
 		"DROP TABLE runtime_coding_cancel_requests",
 		"DELETE FROM runtime_schema_migrations WHERE version IN (18,19)",
 		"DROP TABLE runtime_coding_checkpoints",

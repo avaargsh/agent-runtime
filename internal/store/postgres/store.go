@@ -460,6 +460,27 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("record pre-bind Coding cancellation request migration: %w", err)
 		}
 	}
+	var v20Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 20)",
+	).Scan(&v20Applied); err != nil {
+		return fmt.Errorf("read Coding model receipt migration ledger: %w", err)
+	}
+	if !v20Applied {
+		script, err := migrationFiles.ReadFile("migrations/0020_runtime_coding_model_receipt.up.sql")
+		if err != nil {
+			return fmt.Errorf("read Coding model receipt migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply Coding model receipt migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (20)"); err != nil {
+			return fmt.Errorf("record Coding model receipt migration: %w", err)
+		}
+	}
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_model_receipts", "runtime_coding_model_receipt"); err != nil {
+		return err
+	}
 	// Applied Coding migrations do not prove the immutable fact triggers
 	// are still enabled and bound to the expected function. Re-attest on
 	// every startup, including already-migrated databases.
@@ -469,7 +490,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_cancel_requests", "runtime_coding_cancel_request"); err != nil {
 		return err
 	}
-	// The immutable Coding tables also require their exact v17-v19 column,
+	// The immutable Coding tables also require their exact v17-v20 column,
 	// CHECK and key bindings, not only enabled mutation triggers.
 	if err := verifyCodingStructure(ctx, tx); err != nil {
 		return err
