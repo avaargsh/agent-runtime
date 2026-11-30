@@ -20,3 +20,15 @@ not production HA, durable delivery, tenant routing, a queryable trace store,
 or real multi-service trace continuity. Production Collector version/digest,
 security review, credentials, tenancy, retention and storage/query backend
 remain separately gated.
+
+## Collector restart
+
+A separate opt-in test holds one SDK provider and gRPC connection across
+actual stop/start of the isolated Collector container. It observes a
+pre-outage span in the file, confirms the listener is down, submits a
+synthetic offline span, waits beyond the configured export deadline, and
+restarts the same container. New synthetic probes demonstrate reconnect;
+the final file must contain only post-restart IDs from the same provider.
+The verifier also requires a sanitized export failure signal and excludes
+the offline span. This demonstrates best-effort loss and reconnect, not
+durable export, exactly-once delivery, or application recovery SLO.

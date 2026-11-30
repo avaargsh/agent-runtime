@@ -1,10 +1,10 @@
 name: Runtime real Collector lab (test-only)
 on:
   pull_request:
-    paths: ['internal/tracecontext/**', 'deployments/collector-lab.yaml', 'scripts/verify_collector_lab.py', '.github/workflows/runtime-collector-lab.yml', 'go.mod', 'go.sum']
+    paths: ['internal/tracecontext/**', 'deployments/collector-lab.yaml', 'scripts/verify_collector_lab.py', 'scripts/verify_collector_restart.py', '.github/workflows/runtime-collector-lab.yml', 'go.mod', 'go.sum']
   push:
     branches: ['main', 'feature/**']
-    paths: ['internal/tracecontext/**', 'deployments/collector-lab.yaml', 'scripts/verify_collector_lab.py', '.github/workflows/runtime-collector-lab.yml', 'go.mod', 'go.sum']
+    paths: ['internal/tracecontext/**', 'deployments/collector-lab.yaml', 'scripts/verify_collector_lab.py', 'scripts/verify_collector_restart.py', '.github/workflows/runtime-collector-lab.yml', 'go.mod', 'go.sum']
 permissions:
   contents: read
 env:
@@ -54,6 +54,23 @@ jobs:
           go test -race -count=1 -v -run '^TestRuntimeRealCollectorLab$' ./internal/tracecontext | tee "$lab/test.log"
           docker stop runtime-collector-lab
           python3 scripts/verify_collector_lab.py "$lab/out/traces.jsonl" "$lab/test.log"
+      - name: Restart Collector without replacing Runtime provider
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/runtime-collector-lab"
+          docker start runtime-collector-lab
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:13133/ >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:13133/ >/dev/null
+          RUNTIME_COLLECTOR_RESTART_LAB=isolated-ci \
+          RUNTIME_COLLECTOR_LAB_ENDPOINT=127.0.0.1:4317 \
+          RUNTIME_COLLECTOR_LAB_CA="$lab/tls/cert.pem" \
+          RUNTIME_COLLECTOR_LAB_OUTPUT="$lab/out/traces.jsonl" \
+          go test -race -count=1 -v -run '^TestRuntimeCollectorRestartLab$' ./internal/tracecontext | tee "$lab/restart.log"
+          docker stop runtime-collector-lab
+          python3 scripts/verify_collector_restart.py "$lab/out/traces.jsonl" "$lab/restart.log"
       - name: Collector logs and cleanup
         if: always()
         run: |
