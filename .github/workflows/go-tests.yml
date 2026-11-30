@@ -80,8 +80,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go test -race -count=1 -v -run '^TestLifecycleInspectionRealMTLSAndPostgreSQL
- ./internal/store/postgres | tee "${RUNNER_TEMP}/lifecycle-inspection.log"
+          go test -race -count=1 -v -run '^TestLifecycleInspectionRealMTLSAndPostgreSQL$' ./internal/store/postgres | tee "${RUNNER_TEMP}/lifecycle-inspection.log"
           for status in SUCCEEDED FAILED CANCELLED; do
             grep -Fq -- "--- PASS: TestLifecycleInspectionRealMTLSAndPostgreSQL/$status (" "${RUNNER_TEMP}/lifecycle-inspection.log"
           done
