@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -141,6 +142,48 @@ func TestCodingMigrationRejectsStructuralDrift(t *testing.T) {
 			}
 			if err := store.Migrate(ctx); err == nil {
 				t.Fatal("applied Coding migration ledger concealed structural drift")
+			}
+		})
+	}
+}
+
+// A validated FK catalog row alone is not evidence that PostgreSQL still
+// executes its referential-integrity triggers on ordinary origin writes.
+func TestCodingMigrationRejectsForeignKeyTriggerDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name, table, constraint, mode string
+		parent                        bool
+		mask                          int
+	}{
+		{"checkpoint insert disabled", "runtime_coding_checkpoints", "runtime_coding_checkpoints_tenant_id_run_id_attempt_id_fkey", "DISABLE", false, 5},
+		{"cancel request update replica only", "runtime_coding_cancel_requests", "runtime_coding_cancel_requests_run_id_fkey", "ENABLE REPLICA", false, 17},
+		{"cancel request referenced delete disabled", "runtime_coding_cancel_requests", "runtime_coding_cancel_requests_run_id_fkey", "DISABLE", true, 9},
+		{"checkpoint referenced update disabled", "runtime_coding_checkpoints", "runtime_coding_checkpoints_tenant_id_run_id_attempt_id_fkey", "DISABLE", true, 17},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, store := newTestStore(t)
+			ctx := context.Background()
+			// The fixture uses a disposable schema and a privileged test
+			// database role. Never disable triggers in a deployed database.
+			var ddl string
+			err := pool.QueryRow(ctx, `SELECT pg_catalog.format('ALTER TABLE %I.%I %s TRIGGER %I', ns.nspname, rel.relname, $5::text, tg.tgname)
+				FROM pg_catalog.pg_constraint c
+				JOIN pg_catalog.pg_trigger tg ON tg.tgconstraint=c.oid
+				JOIN pg_catalog.pg_class rel ON rel.oid=tg.tgrelid
+				JOIN pg_catalog.pg_namespace ns ON ns.oid=rel.relnamespace
+				WHERE c.conrelid=pg_catalog.to_regclass(pg_catalog.format('%I.%I',current_schema(),$1::text))
+				  AND c.conname=$2 AND c.contype='f' AND c.convalidated
+				  AND tg.tgisinternal AND tg.tgtype=$3
+				  AND tg.tgrelid=CASE WHEN $4::boolean THEN c.confrelid ELSE c.conrelid END`,
+				tc.table, tc.constraint, tc.mask, tc.parent, tc.mode).Scan(&ddl)
+			if err != nil {
+				t.Fatalf("locate FK trigger: %v", err)
+			}
+			if _, err := pool.Exec(ctx, ddl); err != nil {
+				t.Fatalf("inject FK trigger drift: %v", err)
+			}
+			if err := store.Migrate(ctx); err == nil || !strings.Contains(err.Error(), "Coding key drift: "+tc.table+"."+tc.constraint) {
+				t.Fatalf("expected targeted Coding FK drift rejection, got %v", err)
 			}
 		})
 	}
