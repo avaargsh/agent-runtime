@@ -330,7 +330,7 @@ func callFixedLocalModel(ctx context.Context, endpoint string) (string, int, err
 		Model   string `json:"model"`
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
-			Message struct {
+			Message      struct {
 				Content   string            `json:"content"`
 				ToolCalls []json.RawMessage `json:"tool_calls"`
 			} `json:"message"`
