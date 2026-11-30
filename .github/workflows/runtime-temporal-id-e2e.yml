@@ -89,6 +89,8 @@ jobs:
           go test -race -count=1 -v -run '^TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture$' ./internal/store/postgres | tee "${RUNNER_TEMP}/model-receipt-test.log"
           grep -Fq -- '--- PASS: TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture/committed ' "${RUNNER_TEMP}/model-receipt-test.log"
           grep -Fq -- '--- PASS: TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture/unknown ' "${RUNNER_TEMP}/model-receipt-test.log"
+          grep -Fq -- 'RUNTIME_MODEL_OBSERVATION_RECOVERY_PASS: RECORDED' "${RUNNER_TEMP}/model-receipt-test.log"
+          grep -Fq -- 'RUNTIME_MODEL_OBSERVATION_RECOVERY_PASS: UNKNOWN' "${RUNNER_TEMP}/model-receipt-test.log"
 
       - name: Real Temporal business continuation after a wake hint
         run: |

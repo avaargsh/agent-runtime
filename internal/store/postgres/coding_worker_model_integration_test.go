@@ -158,6 +158,35 @@ waitForCommit:
 	} else if err != nil || len(committedHash) != 64 || committedTokens <= 0 || committedAt.IsZero() || committedAttempt == "" || committedTurn == "" {
 		t.Fatalf("model receipt marker preceded a valid database commit: %v", err)
 	}
+	// Read the exact persisted checkpoint independently of the killed Worker;
+	// never call the allocator from the verifier.
+	cp := run.CodingCheckpoint{
+		AcceptedCodingRef: run.AcceptedCodingRef{TenantID: receipt.TenantID, RunID: receipt.RunID,
+			WorkflowID: receipt.WorkflowID, RunIntentID: receipt.RunIntentID, RequestDigest: receipt.RequestDigest},
+		ExecutionID: bound.ExecutionID,
+	}
+	err = pool.QueryRow(ctx, `SELECT attempt_id::text,turn_id::text,input_digest,policy_revision,config_digest
+		FROM runtime_coding_checkpoints WHERE tenant_id=$1 AND run_id=$2::uuid AND execution_id=$3::uuid`,
+		cp.TenantID, cp.RunID, cp.ExecutionID).
+		Scan(&cp.AttemptID, &cp.TurnID, &cp.InputDigest, &cp.PolicyRevision, &cp.ConfigDigest)
+	if err != nil {
+		t.Fatalf("read persisted checkpoint: %v", err)
+	}
+	expected := postgres.ModelObservation{State: postgres.ModelObservationUnknown}
+	if !beforeReceipt {
+		expected = postgres.ModelObservation{
+			State: postgres.ModelObservationRecorded,
+			Receipt: postgres.ModelReceipt{
+				OutputSHA256: committedHash, OutputTokens: committedTokens, RecordedAt: committedAt,
+			},
+		}
+	}
+	assertModelObservation(t, ctx, store, cp, expected.State, expected.Receipt)
+	wrong := cp
+	wrong.TenantID += "-other"
+	if _, err := store.InspectDisposableModelObservation(ctx, wrong); !errors.Is(err, postgres.ErrModelReceiptDenied) {
+		t.Fatalf("cross-tenant observation before crash: %v", err)
+	}
 	if err := child.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +205,14 @@ waitForCommit:
 	defer w.Stop()
 	var completed startdispatch.ProbeResult
 	runErr := c.GetWorkflow(ctx, receipt.WorkflowID, bound.ExecutionID).Get(ctx, &completed)
+	// A new Store instance observes the same evidence after the real
+	// replacement Worker finishes. These reads do not change the Run.
+	observer := postgres.New(pool)
+	assertModelObservation(t, ctx, observer, cp, expected.State, expected.Receipt)
+	if _, err := observer.InspectDisposableModelObservation(ctx, wrong); !errors.Is(err, postgres.ErrModelReceiptDenied) {
+		t.Fatalf("cross-tenant observation after recovery: %v", err)
+	}
+	t.Logf("RUNTIME_MODEL_OBSERVATION_RECOVERY_PASS: %s", expected.State)
 	if beforeReceipt {
 		var app *temporal.ApplicationError
 		if !errors.As(runErr, &app) || app.Type() != "MODEL_RECEIPT_UNKNOWN" || !app.NonRetryable() {
