@@ -329,6 +329,7 @@ func callFixedLocalModel(ctx context.Context, endpoint string) (string, int, err
 	var out struct {
 		Model   string `json:"model"`
 		Choices []struct {
+			FinishReason string `json:"finish_reason"`
 			Message struct {
 				Content   string            `json:"content"`
 				ToolCalls []json.RawMessage `json:"tool_calls"`
@@ -339,7 +340,7 @@ func callFixedLocalModel(ctx context.Context, endpoint string) (string, int, err
 		} `json:"usage"`
 	}
 	if json.Unmarshal(raw, &out) != nil || out.Model != "local-smollm2" || len(out.Choices) != 1 ||
-		len(out.Choices[0].Message.ToolCalls) != 0 || strings.TrimSpace(out.Choices[0].Message.Content) == "" ||
+		out.Choices[0].FinishReason != "stop" || len(out.Choices[0].Message.ToolCalls) != 0 || strings.TrimSpace(out.Choices[0].Message.Content) == "" ||
 		out.Usage.CompletionTokens <= 0 || out.Usage.CompletionTokens > 24 {
 		return "", 0, errors.New("fixed model fixture received invalid generated content or usage")
 	}
