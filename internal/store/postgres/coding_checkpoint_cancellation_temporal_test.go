@@ -375,8 +375,15 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		t.Fatalf("expected one cancellation request and one terminal event, got %d/%d", requested, canceled)
 	}
 
-	if err := startdispatch.ObserveDisposableCodingCancellation(stepCtx, reopened, observer, codingRef, dispatch.ExecutionID, requestID); err != nil {
-		t.Fatalf("exact canceled execution observation: %v", err)
+	fact, err := startdispatch.ReadDisposableCodingCancellation(stepCtx, reopened, observer, codingRef, dispatch.ExecutionID, requestID)
+	if err != nil || fact.RecordedRequest != saved || fact.CancelRequestedEventID <= 0 ||
+		fact.CanceledEventID <= fact.CancelRequestedEventID {
+		t.Fatalf("exact cancellation observation: %+v (%v)", fact, err)
+	}
+	// Re-read from the repository and Temporal; do not reuse the earlier result.
+	againFact, err := startdispatch.ReadDisposableCodingCancellation(stepCtx, postgres.New(pool), observer, codingRef, dispatch.ExecutionID, requestID)
+	if err != nil || againFact != fact {
+		t.Fatalf("replayed cancellation observation changed: %+v (%v)", againFact, err)
 	}
 	for _, rejected := range []struct {
 		ref                    run.AcceptedCodingRef
@@ -386,8 +393,9 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		{codingRef, dispatch.ExecutionID, uuid.NewString()},
 		{crossTenant, dispatch.ExecutionID, requestID},
 	} {
-		if err := startdispatch.ObserveDisposableCodingCancellation(stepCtx, reopened, observer, rejected.ref, rejected.executionID, rejected.requestID); !errors.Is(err, startdispatch.ErrUnverifiedCodingCancellation) {
-			t.Fatalf("mismatched cancellation observation accepted: %v", err)
+		deniedFact, err := startdispatch.ReadDisposableCodingCancellation(stepCtx, reopened, observer, rejected.ref, rejected.executionID, rejected.requestID)
+		if !errors.Is(err, startdispatch.ErrUnverifiedCodingCancellation) || deniedFact != (startdispatch.CodingCancellationObservation{}) {
+			t.Fatalf("mismatched cancellation observation accepted: %+v (%v)", deniedFact, err)
 		}
 	}
 	assertPersisted()
