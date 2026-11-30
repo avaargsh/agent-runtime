@@ -209,6 +209,14 @@ func newRuntimeMTLSFixture(t *testing.T, handler http.Handler) (*httptest.Server
 }
 
 func TestLifecycleInspectionRealMTLSAndPostgreSQL(t *testing.T) {
+	for _, terminal := range []run.Status{run.StatusSucceeded, run.StatusFailed, run.StatusCancelled} {
+		t.Run(string(terminal), func(t *testing.T) {
+			testLifecycleInspectionRealMTLSAndPostgreSQL(t, terminal)
+		})
+	}
+}
+
+func testLifecycleInspectionRealMTLSAndPostgreSQL(t *testing.T, terminal run.Status) {
 	pool, store := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -273,7 +281,7 @@ func TestLifecycleInspectionRealMTLSAndPostgreSQL(t *testing.T) {
 	}
 	assertRun(run.StatusQueued)
 	// Seed database states only to test authoritative reads, not transitions.
-	for _, status := range []run.Status{run.StatusRunning, run.StatusCancelled} {
+	for _, status := range []run.Status{run.StatusRunning, terminal} {
 		if _, err := pool.Exec(ctx, "UPDATE runs SET status=$1,updated_at=clock_timestamp() WHERE run_id=$2::uuid", string(status), accepted.RunID); err != nil {
 			t.Fatal(err)
 		}
@@ -302,5 +310,5 @@ func TestLifecycleInspectionRealMTLSAndPostgreSQL(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM runtime_outbox)").Scan(&runs, &outbox); err != nil || runs != 1 || outbox != 1 {
 		t.Fatalf("lifecycle reads changed cardinality: %d/%d (%v)", runs, outbox, err)
 	}
-	assertRun(run.StatusCancelled)
+	assertRun(terminal)
 }
