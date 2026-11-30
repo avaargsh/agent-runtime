@@ -21,6 +21,7 @@ import (
 	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/securitycontext"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 const (
@@ -134,6 +135,11 @@ func (c Client) Invoke(ctx context.Context, turn Turn, identity run.Identity) (R
 		return result, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Propagate an existing W3C trace identity only after the mandatory
+	// identity, protection and audit checks. Opaque vendor state and
+	// arbitrary baggage are not authorized metadata on this boundary.
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
+	req.Header.Del("Tracestate")
 	h := c.HTTP
 	if h == nil {
 		h = &http.Client{Timeout: 15 * time.Second}
