@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"testing"
 
-	commonpb "go.temporal.io/api/common/v1"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/sdk/converter"
 )
 
