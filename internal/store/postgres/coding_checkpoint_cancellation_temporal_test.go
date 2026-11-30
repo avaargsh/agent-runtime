@@ -282,6 +282,20 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	if _, err := pool.Exec(stepCtx, "UPDATE runtime_coding_cancel_requests SET request_id=request_id"); err == nil {
 		t.Fatal("recorded request is mutable")
 	}
+	// A recorded request and a live execution are not terminal evidence.
+	live, err := c.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, dispatch.ExecutionID)
+	if err != nil || live.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING ||
+		live.GetWorkflowExecutionInfo().GetExecution().GetWorkflowId() != receipt.WorkflowID ||
+		live.GetWorkflowExecutionInfo().GetExecution().GetRunId() != dispatch.ExecutionID {
+		t.Fatalf("expected the exact execution still RUNNING before cancellation: %v (%v)", live, err)
+	}
+	wrongExecution := uuid.NewString()
+	var wrongExecutionAbsent *serviceerror.NotFound
+	if _, err := c.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, wrongExecution); !errors.As(err, &wrongExecutionAbsent) {
+		t.Fatalf("wrong execution must not resolve to the live workflow: %v", err)
+	}
+	assertPersisted()
+
 	// Submit the cancellation through a disposable client. The test transport
 	// boundary discards the successful ACK by tearing down the sender; the
 	// observer starts with only the original execution/request identity.
@@ -313,9 +327,17 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		t.Fatalf("expected Temporal cancellation, not probe success: %+v (%v)", result, err)
 	}
 	described, err := observer.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, dispatch.ExecutionID)
-	if err != nil || described.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED {
+	if err != nil || described.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED ||
+		described.GetWorkflowExecutionInfo().GetExecution().GetWorkflowId() != receipt.WorkflowID ||
+		described.GetWorkflowExecutionInfo().GetExecution().GetRunId() != dispatch.ExecutionID {
 		t.Fatalf("exact Temporal execution did not close CANCELED: %v (%v)", described, err)
 	}
+	// A closed workflow must not make a different execution appear canceled.
+	wrongExecutionAbsent = nil
+	if _, err := observer.DescribeWorkflowExecution(stepCtx, receipt.WorkflowID, wrongExecution); !errors.As(err, &wrongExecutionAbsent) {
+		t.Fatalf("wrong execution must remain absent after cancellation: %v", err)
+	}
+	assertPersisted()
 	select {
 	case err := <-stopped:
 		if !errors.Is(err, context.Canceled) {
