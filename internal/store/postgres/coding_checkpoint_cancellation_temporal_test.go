@@ -295,6 +295,9 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		t.Fatalf("wrong execution must not resolve to the live workflow: %v", err)
 	}
 	assertPersisted()
+	if err := startdispatch.ObserveDisposableCodingCancellation(stepCtx, reopened, c, codingRef, dispatch.ExecutionID, requestID); !errors.Is(err, startdispatch.ErrUnverifiedCodingCancellation) {
+		t.Fatalf("running execution must not qualify as canceled: %v", err)
+	}
 
 	// Submit the cancellation through a disposable client. The test transport
 	// boundary discards the successful ACK by tearing down the sender; the
@@ -371,6 +374,23 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	if requested != 1 || canceled != 1 {
 		t.Fatalf("expected one cancellation request and one terminal event, got %d/%d", requested, canceled)
 	}
+
+	if err := startdispatch.ObserveDisposableCodingCancellation(stepCtx, reopened, observer, codingRef, dispatch.ExecutionID, requestID); err != nil {
+		t.Fatalf("exact canceled execution observation: %v", err)
+	}
+	for _, rejected := range []struct {
+		ref                    run.AcceptedCodingRef
+		executionID, requestID string
+	}{
+		{codingRef, wrongExecution, requestID},
+		{codingRef, dispatch.ExecutionID, uuid.NewString()},
+		{crossTenant, dispatch.ExecutionID, requestID},
+	} {
+		if err := startdispatch.ObserveDisposableCodingCancellation(stepCtx, reopened, observer, rejected.ref, rejected.executionID, rejected.requestID); !errors.Is(err, startdispatch.ErrUnverifiedCodingCancellation) {
+			t.Fatalf("mismatched cancellation observation accepted: %v", err)
+		}
+	}
+	assertPersisted()
 
 	// The SRE pre-Decision cancel command must not accept a Coding checkpoint,
 	// even for a correctly bound, already canceled probe execution.
