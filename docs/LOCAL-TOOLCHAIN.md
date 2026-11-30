@@ -22,20 +22,52 @@ test "$(go env GOVERSION)" = "go1.26.11"
 
 ## Install Go 1.26.11
 
-This archive matches the checksum published at
-`https://go.dev/dl/?mode=json&include=all` for
-`go1.26.11.linux-amd64.tar.gz`:
+The original Ubuntu 24.04.5 LTS validation recorded the following SHA-256
+for `go1.26.11.linux-amd64.tar.gz` from the official
+[Go downloads index](https://go.dev/dl/?mode=json&include=all):
 `9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec`.
+Confirm this checksum against the official index before installing. This example
+is for Linux amd64 only; select the correct archive and published digest on
+other platforms.
+
+The following revised procedure checks the downloaded bytes before extracting
+and uses a fresh versioned installation directory rather than deleting an
+existing Go SDK. It requires `curl`, `sha256sum`, and `tar`.
 
 ```sh
-curl -fsSL -o /tmp/go1.26.11.linux-amd64.tar.gz https://go.dev/dl/go1.26.11.linux-amd64.tar.gz
-mkdir -p "$HOME/sdk"
-rm -rf "$HOME/sdk/go"
-tar -C "$HOME/sdk" -xzf /tmp/go1.26.11.linux-amd64.tar.gz
-export PATH="$HOME/sdk/go/bin:$PATH"
+(
+  set -eu
+  sdk="$HOME/sdk/go1.26.11"
+  archive=go1.26.11.linux-amd64.tar.gz
+  sha=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsSL -o "$tmp/$archive" "https://go.dev/dl/$archive"
+  (cd "$tmp" && printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -)
+  mkdir -p "$HOME/sdk"
+  # mkdir fails if this destination already exists; do not overwrite it.
+  mkdir "$sdk"
+  tar -C "$sdk" -xzf "$tmp/$archive"
+  GOTOOLCHAIN=local "$sdk/go/bin/go" version
+  test "$(GOTOOLCHAIN=local "$sdk/go/bin/go" env GOVERSION)" = go1.26.11
+)
+```
+
+After a successful installation, select it in your current shell:
+
+```sh
+export PATH="$HOME/sdk/go1.26.11/go/bin:$PATH"
 export GOTOOLCHAIN=local
 test "$(go env GOVERSION)" = "go1.26.11"
 ```
+
+If the versioned destination already exists, inspect it and reuse a verified
+installation or choose a fresh destination. Do not delete an existing SDK
+as part of these instructions. If extraction fails, the new directory may
+contain a partial installation; inspect it before retrying.
+
+The results below describe the original installation and verification, not
+a rerun of this revised procedure.
 
 Observed `go version` after that install:
 
@@ -50,9 +82,10 @@ From a clean checkout of `037888dddc6de90de3a9a18dead86efbe8fbf0fb`, with
 
 - `go mod verify` printed `all modules verified`.
 - `go mod tidy` followed by `git diff --exit-code -- go.mod go.sum` exited 0.
-- `go test -race -count=1 ./...` exited 0. Every package under `cmd` and
-  `internal` printed `ok`, except `cmd/decision-authority-api` and
-  `cmd/starter`, which printed `[no test files]`.
+- `go test -race -count=1 ./...` exited 0. The tested packages printed `ok`; packages without tests, including
+  `cmd/decision-authority-api`, `cmd/starter` and `internal/startdispatch`,
+  printed `[no test files]`. PostgreSQL and other opt-in service tests were
+  not enabled in this local run.
 - `go vet ./...` exited 0.
 - `test -z "$(gofmt -l cmd internal)"` exited 0.
 
