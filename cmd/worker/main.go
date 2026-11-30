@@ -12,7 +12,6 @@ import (
 	"github.com/avaargsh/agent-runtime/internal/tracecontext"
 	"github.com/avaargsh/agent-runtime/internal/workflows"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.opentelemetry.io/otel"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/worker"
@@ -52,9 +51,16 @@ func main() {
 	}
 	defer c.Close()
 
+	tracer, shutdownTracing, err := tracecontext.NewOTLPWorkerTracing(startupCtx,
+		os.Getenv("RUNTIME_OTLP_GRPC_ENDPOINT"), os.Getenv("RUNTIME_OTLP_BEARER_TOKEN"), nil)
+	if err != nil {
+		// A misconfigured optional telemetry sink must not stop business work.
+		log.Print("Runtime OTLP recording disabled: invalid or unavailable configuration")
+	}
+
 	w := worker.New(c, workflows.Queue, worker.Options{
 		Interceptors: []interceptor.WorkerInterceptor{
-			tracecontext.NewActivityTracingInterceptor(otel.Tracer("github.com/avaargsh/agent-runtime")),
+			tracecontext.NewActivityTracingInterceptor(tracer),
 		},
 	})
 	w.RegisterWorkflow(workflows.Run)
@@ -68,7 +74,15 @@ func main() {
 		PollInterval:       250 * time.Millisecond,
 		BreakerReadTimeout: 250 * time.Millisecond,
 	})
-	if err := w.Run(worker.InterruptCh()); err != nil {
-		log.Fatal(err)
+	runErr := w.Run(worker.InterruptCh())
+	// Run returns after stopping the Worker. Flush independently of the
+	// canceled startup/worker context, even when Run returned an error.
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := shutdownTracing(shutdownCtx); err != nil {
+		log.Print("Runtime OTLP shutdown incomplete; buffered telemetry may be lost")
+	}
+	cancelShutdown()
+	if runErr != nil {
+		log.Fatal(runErr)
 	}
 }
