@@ -12,7 +12,9 @@ import (
 	"github.com/avaargsh/agent-runtime/internal/tracecontext"
 	"github.com/avaargsh/agent-runtime/internal/workflows"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/worker"
 )
 
@@ -50,7 +52,11 @@ func main() {
 	}
 	defer c.Close()
 
-	w := worker.New(c, workflows.Queue, worker.Options{})
+	w := worker.New(c, workflows.Queue, worker.Options{
+		Interceptors: []interceptor.WorkerInterceptor{
+			tracecontext.NewActivityTracingInterceptor(otel.Tracer("github.com/avaargsh/agent-runtime")),
+		},
+	})
 	w.RegisterWorkflow(workflows.Run)
 	w.RegisterActivity(&activities.Activities{
 		Client:             decision.Client{Endpoint: endpoint, Audit: store},
