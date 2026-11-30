@@ -91,6 +91,96 @@ func runCodingWorkerCrashFixture(t *testing.T, endpoint string, beforeReceipt bo
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Exercise the same existing-admission checks used by the external
+	// driver; a wrong ACP Run must fail before the Worker or model starts.
+	if _, err := validateExistingModelRun(ctx, pool, store, receipt.TenantID, receipt.RunIntentID, receipt.RequestDigest, "00000000-0000-4000-8000-000000000001"); err == nil {
+		t.Fatal("different external Run identity accepted")
+	}
+	existing, err := validateExistingModelRun(ctx, pool, store, receipt.TenantID, receipt.RunIntentID, receipt.RequestDigest, receipt.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runExistingModelWorkerRecovery(t, ctx, pool, store, existing, endpoint, beforeReceipt, false)
+}
+
+// This opt-in driver consumes an existing ACP-admitted Coding Issue Run in
+// the dedicated external fixture database. It never calls AcceptIntent,
+// reads Issue contents for prompting, or creates another Run. The model
+// input remains the existing fixed greeting, not a business Coding task.
+func TestExternalIssueModelWorkerRecovery(t *testing.T) {
+	if os.Getenv("RUNTIME_EXTERNAL_ISSUE_MODEL_TEST") != "1" {
+		t.Skip("requires an existing isolated ACP admission and local fixed model")
+	}
+	endpoint := os.Getenv("RUNTIME_CODING_MODEL_URL")
+	if !validFixedModelEndpoint(endpoint) || !filepath.IsAbs(os.Getenv("RUNTIME_ISSUE_TEMPORAL_CLI")) {
+		t.Fatal("external model fixture requires exact loopback endpoint and local Temporal CLI")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	pool := externalIssuePool(t, ctx)
+	store := postgres.New(pool)
+	tenant, intent, digest, runID := os.Getenv("RUNTIME_ISSUE_TENANT"), os.Getenv("RUNTIME_ISSUE_INTENT"), os.Getenv("RUNTIME_ISSUE_DIGEST"), os.Getenv("RUNTIME_ISSUE_RUN")
+	receipt, err := validateExistingModelRun(ctx, pool, store, tenant, intent, digest, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runExistingModelWorkerRecovery(t, ctx, pool, store, receipt, endpoint, false, true)
+	var runs, starts, delivered, attempts, turns, requests, receipts, effects int
+	err = pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM runs),
+		(SELECT count(*) FROM runtime_outbox WHERE event_type='RUN_START_REQUESTED'),
+		(SELECT count(delivered_at) FROM runtime_outbox WHERE event_type='RUN_START_REQUESTED'),
+		(SELECT count(*) FROM runtime_run_attempts),
+		(SELECT count(*) FROM runtime_decision_turns),
+		(SELECT count(*) FROM runtime_coding_model_requests),
+		(SELECT count(*) FROM runtime_coding_model_receipts),
+		(SELECT count(*) FROM runtime_execution_outbox)`).
+		Scan(&runs, &starts, &delivered, &attempts, &turns, &requests, &receipts, &effects)
+	if err != nil || runs != 1 || starts != 1 || delivered != 1 || attempts != 1 || turns != 1 || requests != 1 || receipts != 1 || effects != 0 {
+		t.Fatalf("external model fixture duplicated identity or effects: %d/%d/%d/%d/%d/%d/%d/%d (%v)", runs, starts, delivered, attempts, turns, requests, receipts, effects, err)
+	}
+	t.Logf("EXTERNAL_ISSUE_MODEL_RECOVERY_PASS: same Run %s; one request and receipt; business state unchanged", runID)
+}
+
+// No admission or model work is performed by the read-only preflight.
+// The shared fixture requires an exact fresh queued Run with its immutable
+// principal and one pending start before it starts a disposable Worker.
+func validateExistingModelRun(ctx context.Context, pool *pgxpool.Pool, store *postgres.Store, tenant, intent, digest, runID string) (run.IntentReceipt, error) {
+	receipt, err := store.LookupIntent(ctx, tenant, intent, digest)
+	if err != nil || receipt.RunID == "" || receipt.RunID != runID || receipt.WorkflowID != run.ACPWorkflowPrefix+runID {
+		return run.IntentReceipt{}, errors.New("existing admission identity mismatch")
+	}
+	principal, err := store.GetRunPrincipalSnapshot(ctx, tenant, runID)
+	if err != nil || principal.Validate() != nil {
+		return run.IntentReceipt{}, errors.New("existing admission missing immutable principal")
+	}
+	var raw []byte
+	var runs, starts, pending, attempts, turns, checkpoints, requests, receipts, effects int
+	var status string
+	err = pool.QueryRow(ctx, `SELECT input,status,
+		(SELECT count(*) FROM runs),
+		(SELECT count(*) FROM runtime_outbox WHERE event_type='RUN_START_REQUESTED'),
+		(SELECT count(*) FROM runtime_outbox WHERE aggregate_id=$1::uuid AND tenant_id=$2 AND event_type='RUN_START_REQUESTED' AND delivered_at IS NULL),
+		(SELECT count(*) FROM runtime_run_attempts),
+		(SELECT count(*) FROM runtime_decision_turns),
+		(SELECT count(*) FROM runtime_coding_checkpoints),
+		(SELECT count(*) FROM runtime_coding_model_requests),
+		(SELECT count(*) FROM runtime_coding_model_receipts),
+		(SELECT count(*) FROM runtime_execution_outbox)
+		FROM runs WHERE run_id=$1::uuid AND tenant_id=$2`, runID, tenant).
+		Scan(&raw, &status, &runs, &starts, &pending, &attempts, &turns, &checkpoints, &requests, &receipts, &effects)
+	if err != nil || status != "QUEUED" || runs != 1 || starts != 1 || pending != 1 || attempts != 0 ||
+		turns != 0 || checkpoints != 0 || requests != 0 || receipts != 0 || effects != 0 {
+		return run.IntentReceipt{}, errors.New("existing admission is not a fresh isolated Run")
+	}
+	if _, _, err := run.DecodeDisposableIssueInput(raw); err != nil {
+		return run.IntentReceipt{}, errors.New("existing admission is not a typed disposable Issue")
+	}
+	return receipt, nil
+}
+
+func runExistingModelWorkerRecovery(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *postgres.Store, receipt run.IntentReceipt, endpoint string, beforeReceipt, external bool) {
+	t.Helper()
 	server, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
 		CachedDownload: testsuite.CachedDownload{Version: "v1.10.0"},
 		ExistingPath:   os.Getenv("RUNTIME_ISSUE_TEMPORAL_CLI"),
@@ -120,6 +210,10 @@ func runCodingWorkerCrashFixture(t *testing.T, endpoint string, beforeReceipt bo
 		"RUNTIME_MODEL_EXECUTION_ID=" + bound.ExecutionID,
 		"RUNTIME_MODEL_MARKER=" + marker,
 		"RUNTIME_MODEL_BEFORE_RECEIPT=" + strconv.FormatBool(beforeReceipt),
+	}
+	if external {
+		child.Env = append(child.Env, "RUNTIME_MODEL_EXTERNAL_CHILD=1",
+			"RUNTIME_ISSUE_DATABASE_URL="+os.Getenv("RUNTIME_ISSUE_DATABASE_URL"))
 	}
 	child.Stdout, child.Stderr = os.Stdout, os.Stderr
 	if err := child.Start(); err != nil {
@@ -336,20 +430,26 @@ func TestCodingModelWorkerChild(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
-	if err != nil || cfg.ConnConfig.Host != "127.0.0.1" {
-		t.Fatal("model child requires the disposable loopback database")
+	var pool *pgxpool.Pool
+	if os.Getenv("RUNTIME_MODEL_EXTERNAL_CHILD") == "1" {
+		// Reuse the strict dedicated runtime72_disposable DSN validator.
+		pool = externalIssuePool(t, ctx)
+	} else {
+		cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+		if err != nil || cfg.ConnConfig.Host != "127.0.0.1" {
+			t.Fatal("model child requires the disposable loopback database")
+		}
+		schema := os.Getenv("RUNTIME_MODEL_SCHEMA")
+		if !strings.HasPrefix(schema, "test_runtime_") {
+			t.Fatal("model child requires the isolated parent test schema")
+		}
+		cfg.ConnConfig.RuntimeParams["search_path"] = schema
+		pool, err = pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
 	}
-	schema := os.Getenv("RUNTIME_MODEL_SCHEMA")
-	if !strings.HasPrefix(schema, "test_runtime_") {
-		t.Fatal("model child requires the isolated parent test schema")
-	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = schema
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
 	temporalAddress := os.Getenv("RUNTIME_MODEL_TEMPORAL")
 	marker := os.Getenv("RUNTIME_MODEL_MARKER")
 	if !strings.HasPrefix(temporalAddress, "127.0.0.1:") || !filepath.IsAbs(marker) {
