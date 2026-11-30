@@ -141,7 +141,7 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 				if used[i] {
 					continue
 				}
-				normalized := strings.NewReplacer("(", "", ")", "", " ", "", "\n", "", "\t", "", "\r", "", "::text", "", "::uuid", "").Replace(source)
+				normalized := normalizeCodingCheckExpression(source)
 				for _, expected := range c.allowed {
 					if normalized == expected {
 						used[i] = true
@@ -202,4 +202,17 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 		}
 	}
 	return nil
+}
+
+// normalizeCodingCheckExpression removes PostgreSQL deparser formatting
+// only outside single-quoted literals. The expected expressions are fixed,
+// simple predicates, not arbitrary SQL; preserving literal bytes prevents
+// broadened regex classes or changed identity prefixes from matching.
+func normalizeCodingCheckExpression(source string) string {
+	replacer := strings.NewReplacer("(", "", ")", "", " ", "", "\n", "", "\t", "", "\r", "", "::text", "", "::uuid", "")
+	parts := strings.Split(source, "'")
+	for i := 0; i < len(parts); i += 2 {
+		parts[i] = replacer.Replace(parts[i])
+	}
+	return strings.Join(parts, "'")
 }
