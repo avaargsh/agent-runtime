@@ -15,6 +15,12 @@ import (
 )
 
 func TestDisposableModelReceipt(t *testing.T) {
+	t.Run("reserved", func(t *testing.T) { testDisposableModelReceipt(t, false) })
+	t.Run("legacy_v20", func(t *testing.T) { testDisposableModelReceipt(t, true) })
+}
+
+func testDisposableModelReceipt(t *testing.T, legacy bool) {
+	t.Helper()
 	pool, store := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -66,13 +72,39 @@ func TestDisposableModelReceipt(t *testing.T) {
 	if _, err := store.RecordDisposableModelReceipt(ctx, cp, digest, 25); !errors.Is(err, postgres.ErrModelReceiptDenied) {
 		t.Fatalf("out-of-budget receipt accepted: %v", err)
 	}
-	first, err := store.RecordDisposableModelReceipt(ctx, cp, digest, 19)
-	if err != nil || first.OutputSHA256 != digest || first.OutputTokens != 19 || first.RecordedAt.IsZero() {
-		t.Fatalf("receipt: %+v (%v)", first, err)
+	if _, err := store.RecordDisposableModelReceipt(ctx, cp, digest, 19); !errors.Is(err, postgres.ErrModelReceiptDenied) {
+		t.Fatalf("new receipt without reservation accepted: %v", err)
+	}
+	var first postgres.ModelReceipt
+	if legacy {
+		// Recreate a v20 schema and seed an existing observation using the
+		// old storage contract. Upgrade must not invent a v21 reservation.
+		if _, err := pool.Exec(ctx, "DROP TABLE runtime_coding_model_requests; DELETE FROM runtime_schema_migrations WHERE version=21"); err != nil {
+			t.Fatal(err)
+		}
+		first.OutputSHA256, first.OutputTokens = digest, 19
+		if err := pool.QueryRow(ctx, "INSERT INTO runtime_coding_model_receipts (run_id, output_sha256, output_tokens) VALUES ($1::uuid,$2,$3) RETURNING recorded_at", cp.RunID, digest, 19).Scan(&first.RecordedAt); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatalf("upgrade v20 receipt: %v", err)
+		}
+	} else {
+		reserved, err := store.ReserveDisposableModelObservation(ctx, cp)
+		if err != nil || !reserved {
+			t.Fatalf("reserve observation: %t (%v)", reserved, err)
+		}
+		first, err = store.RecordDisposableModelReceipt(ctx, cp, digest, 19)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if first.OutputSHA256 != digest || first.OutputTokens != 19 || first.RecordedAt.IsZero() {
+		t.Fatalf("invalid receipt: %+v", first)
 	}
 	reopened := postgres.New(pool)
 	if reserved, err := reopened.ReserveDisposableModelObservation(ctx, cp); err != nil || reserved {
-		t.Fatalf("legacy receipt must block a new reservation: %t (%v)", reserved, err)
+		t.Fatalf("existing receipt must block a new reservation: %t (%v)", reserved, err)
 	}
 	got, err := reopened.ReadDisposableModelReceipt(ctx, cp)
 	if err != nil || got != first {
@@ -88,11 +120,16 @@ func TestDisposableModelReceipt(t *testing.T) {
 	if _, err := pool.Exec(ctx, "UPDATE runtime_coding_model_receipts SET output_tokens=output_tokens"); err == nil {
 		t.Fatal("receipt mutation allowed")
 	}
-	var count, effects int
+	var count, requests, effects int
 	var status string
-	err = pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runtime_coding_model_receipts), (SELECT count(*) FROM runtime_execution_outbox), status FROM runs WHERE run_id=$1::uuid", ref.RunID).Scan(&count, &effects, &status)
-	if err != nil || count != 1 || effects != 0 || status != "QUEUED" {
-		t.Fatalf("unexpected receipt/Run/effect state: %d/%d/%s (%v)", count, effects, status, err)
+	wantRequests := 1
+	if legacy {
+		wantRequests = 0
+	}
+	err = pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runtime_coding_model_receipts), (SELECT count(*) FROM runtime_coding_model_requests), (SELECT count(*) FROM runtime_execution_outbox), status FROM runs WHERE run_id=$1::uuid", ref.RunID).
+		Scan(&count, &requests, &effects, &status)
+	if err != nil || count != 1 || requests != wantRequests || effects != 0 || status != "QUEUED" {
+		t.Fatalf("unexpected receipt/request/effect/Run state: %d/%d/%d/%s (%v)", count, requests, effects, status, err)
 	}
 }
 

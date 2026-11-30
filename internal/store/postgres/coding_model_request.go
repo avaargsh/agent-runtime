@@ -22,11 +22,7 @@ func (s *Store) ReserveDisposableModelObservation(ctx context.Context, cp run.Co
 	if err != nil {
 		return false, err
 	}
-	schema := s.pool.Config().ConnConfig.RuntimeParams["search_path"]
-	if schema == "" {
-		schema = "public"
-	}
-	requests := pgx.Identifier{schema, "runtime_coding_model_requests"}.Sanitize()
+	requests := s.modelRequestRelation()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, run.ErrRepositoryUnavailable
@@ -64,4 +60,12 @@ func (s *Store) ReserveDisposableModelObservation(ctx context.Context, cp run.Co
 		return false, run.ErrRepositoryUnavailable
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+func (s *Store) modelRequestRelation() string {
+	schema := s.pool.Config().ConnConfig.RuntimeParams["search_path"]
+	if schema == "" {
+		schema = "public"
+	}
+	return pgx.Identifier{schema, "runtime_coding_model_requests"}.Sanitize()
 }

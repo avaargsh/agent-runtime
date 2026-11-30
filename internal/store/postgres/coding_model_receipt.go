@@ -63,8 +63,10 @@ const modelReceiptBinding = `
 `
 
 // RecordDisposableModelReceipt records only an observation supplied by a
-// trusted internal caller. The fixed fixture has a 24-token output limit.
-// No network request, business state change or protected effect occurs.
+// trusted internal caller. New observations require the v21 pre-call marker;
+// exact replay of a legacy v20 observation remains read-only. Neither marker
+// nor receipt proves a provider call or authorizes any business outcome.
+// The fixed fixture has a 24-token output limit. No network call occurs.
 func (s *Store) RecordDisposableModelReceipt(ctx context.Context, cp run.CodingCheckpoint, digest string, tokens int) (ModelReceipt, error) {
 	if !validModelCheckpoint(cp) || !modelOutputDigest.MatchString(digest) || tokens < 1 || tokens > 24 {
 		return ModelReceipt{}, ErrModelReceiptDenied
@@ -83,9 +85,12 @@ func (s *Store) RecordDisposableModelReceipt(ctx context.Context, cp run.CodingC
 		INSERT INTO %s (run_id, output_sha256, output_tokens)
 		SELECT c.run_id, $12, $13 FROM %s c
 		JOIN %s r ON r.tenant_id=c.tenant_id AND r.run_id=c.run_id
-		WHERE %s AND r.status='QUEUED' FOR SHARE OF r
+		WHERE %s AND r.status='QUEUED'
+		  AND EXISTS (SELECT 1 FROM %s m WHERE m.run_id=c.run_id
+		    AND m.request_profile='fixed-greeting/v1')
+		FOR SHARE OF r
 		ON CONFLICT (run_id) DO NOTHING
-	`, receipts, checkpoints, runs, binding), append(modelReceiptArgs(cp), digest, tokens)...)
+	`, receipts, checkpoints, runs, binding, s.modelRequestRelation()), append(modelReceiptArgs(cp), digest, tokens)...)
 	if err != nil {
 		return ModelReceipt{}, run.ErrRepositoryUnavailable
 	}
