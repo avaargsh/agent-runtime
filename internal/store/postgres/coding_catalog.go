@@ -191,6 +191,26 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 						  AND a.attname=names.name AND NOT a.attisdropped
 					)
 					AND c.confupdtype='a' AND c.confdeltype='r' AND c.confmatchtype='s'
+					-- A validated FK can still have disabled or replica-only
+					-- referential-integrity triggers. Attest the complete
+					-- four-trigger set on both ordinary, nonpartitioned tables.
+					AND (
+						SELECT count(*)=4
+						  AND count(*) FILTER (WHERE tg.tgisinternal AND tg.tgenabled IN ('O','A')
+						    AND NOT tg.tgdeferrable AND NOT tg.tginitdeferred
+						    AND fn.pronamespace='pg_catalog'::regnamespace)=4
+						  AND count(*) FILTER (WHERE tg.tgrelid=c.conrelid AND tg.tgtype=5
+						    AND fn.proname='RI_FKey_check_ins')=1
+						  AND count(*) FILTER (WHERE tg.tgrelid=c.conrelid AND tg.tgtype=17
+						    AND fn.proname='RI_FKey_check_upd')=1
+						  AND count(*) FILTER (WHERE tg.tgrelid=c.confrelid AND tg.tgtype=9
+						    AND fn.proname='RI_FKey_restrict_del')=1
+						  AND count(*) FILTER (WHERE tg.tgrelid=c.confrelid AND tg.tgtype=17
+						    AND fn.proname='RI_FKey_noaction_upd')=1
+						FROM pg_catalog.pg_trigger tg
+						JOIN pg_catalog.pg_proc fn ON fn.oid=tg.tgfoid
+						WHERE tg.tgconstraint=c.oid
+					)
 				  ))
 			)`, spec.table, k.name, k.kind, k.local, k.target, k.remote).Scan(&valid)
 			if err != nil {
