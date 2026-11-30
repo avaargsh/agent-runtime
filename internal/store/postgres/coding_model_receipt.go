@@ -11,7 +11,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-var ErrModelReceiptDenied = errors.New("disposable model receipt denied or not recorded")
+var ErrModelReceiptDenied = errors.New("disposable model receipt denied")
+
+// ErrModelReceiptAbsent means the exact checkpoint and delivered start
+// matched, but no observation exists. It never authorizes model dispatch.
+var ErrModelReceiptAbsent = errors.New("disposable model receipt absent")
 
 var modelOutputDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -86,6 +90,9 @@ func (s *Store) RecordDisposableModelReceipt(ctx context.Context, cp run.CodingC
 		return ModelReceipt{}, run.ErrRepositoryUnavailable
 	}
 	got, err := readModelReceipt(ctx, tx, checkpoints, receipts, binding, cp)
+	if errors.Is(err, ErrModelReceiptAbsent) {
+		return ModelReceipt{}, ErrModelReceiptDenied
+	}
 	if err != nil {
 		return ModelReceipt{}, err
 	}
@@ -112,16 +119,26 @@ func (s *Store) ReadDisposableModelReceipt(ctx context.Context, cp run.CodingChe
 }
 
 func readModelReceipt(ctx context.Context, q checkpointQueryer, checkpoints, receipts, binding string, cp run.CodingCheckpoint) (ModelReceipt, error) {
-	var got ModelReceipt
+	var present bool
+	var digest *string
+	var tokens *int
+	var recorded *time.Time
 	err := q.QueryRow(ctx, fmt.Sprintf(`
-		SELECT m.output_sha256, m.output_tokens, m.recorded_at
-		FROM %s m JOIN %s c USING (run_id) WHERE %s
-	`, receipts, checkpoints, binding), modelReceiptArgs(cp)...).Scan(&got.OutputSHA256, &got.OutputTokens, &got.RecordedAt)
+		SELECT m.run_id IS NOT NULL, m.output_sha256, m.output_tokens, m.recorded_at
+		FROM %s c LEFT JOIN %s m USING (run_id) WHERE %s
+	`, checkpoints, receipts, binding), modelReceiptArgs(cp)...).Scan(&present, &digest, &tokens, &recorded)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ModelReceipt{}, ErrModelReceiptDenied
 	}
-	if err != nil || !modelOutputDigest.MatchString(got.OutputSHA256) || got.OutputTokens < 1 || got.OutputTokens > 24 || got.RecordedAt.IsZero() {
+	if err != nil {
 		return ModelReceipt{}, run.ErrRepositoryUnavailable
 	}
-	return got, nil
+	if !present {
+		return ModelReceipt{}, ErrModelReceiptAbsent
+	}
+	if digest == nil || tokens == nil || recorded == nil || !modelOutputDigest.MatchString(*digest) ||
+		*tokens < 1 || *tokens > 24 || recorded.IsZero() {
+		return ModelReceipt{}, run.ErrRepositoryUnavailable
+	}
+	return ModelReceipt{OutputSHA256: *digest, OutputTokens: *tokens, RecordedAt: *recorded}, nil
 }

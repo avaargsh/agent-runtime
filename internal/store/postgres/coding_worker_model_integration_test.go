@@ -253,12 +253,12 @@ func newCodingModelWorker(c client.Client, pool *pgxpool.Pool, store *postgres.S
 		if err == nil {
 			return checkpoint, nil
 		}
-		if !errors.Is(err, postgres.ErrModelReceiptDenied) {
+		if !errors.Is(err, postgres.ErrModelReceiptAbsent) {
 			return checkpoint, err
 		}
-		// Absence or denied binding alone cannot authorize dispatch. Only the
-		// isolated fixture's original exclusive request fence can start its
-		// fixed call, and a preexisting receipt with a different binding blocks it.
+		// Exact-binding absence alone cannot authorize dispatch. The isolated
+		// fixture's original exclusive request fence must also allow its
+		// fixed call; denied or unavailable observations never reach it.
 		started, err := pool.Exec(ctx, `INSERT INTO fixture_worker_model_requests (run_id,execution_id)
 			SELECT $1::uuid,$2::uuid
 			WHERE NOT EXISTS (SELECT 1 FROM runtime_coding_model_receipts WHERE run_id=$1::uuid)

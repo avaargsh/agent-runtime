@@ -29,6 +29,9 @@ func TestDisposableModelReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := strings.Repeat("a", 64)
+	if _, err := store.ReadDisposableModelReceipt(ctx, cp); !errors.Is(err, postgres.ErrModelReceiptDenied) {
+		t.Fatalf("unverified start must not report receipt absence: %v", err)
+	}
 	if _, err := store.RecordDisposableModelReceipt(ctx, cp, digest, 19); !errors.Is(err, postgres.ErrModelReceiptDenied) {
 		t.Fatalf("missing delivered start: %v", err)
 	}
@@ -41,6 +44,9 @@ func TestDisposableModelReceipt(t *testing.T) {
 	if err := store.AcknowledgeRuntimeStart(ctx, lease); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.ReadDisposableModelReceipt(ctx, cp); !errors.Is(err, postgres.ErrModelReceiptAbsent) {
+		t.Fatalf("exact binding without receipt must report absence: %v", err)
+	}
 	for _, wrong := range []run.CodingCheckpoint{
 		func() run.CodingCheckpoint { v := cp; v.TenantID += "-other"; return v }(),
 		func() run.CodingCheckpoint { v := cp; v.ExecutionID = uuid.NewString(); return v }(),
@@ -48,6 +54,9 @@ func TestDisposableModelReceipt(t *testing.T) {
 		func() run.CodingCheckpoint { v := cp; v.TurnID = uuid.NewString(); return v }(),
 		func() run.CodingCheckpoint { v := cp; v.InputDigest = "sha256:" + strings.Repeat("b", 64); return v }(),
 	} {
+		if _, err := store.ReadDisposableModelReceipt(ctx, wrong); !errors.Is(err, postgres.ErrModelReceiptDenied) {
+			t.Fatalf("wrong checkpoint must not report absence: %v", err)
+		}
 		if _, err := store.RecordDisposableModelReceipt(ctx, wrong, digest, 19); !errors.Is(err, postgres.ErrModelReceiptDenied) {
 			t.Fatalf("wrong checkpoint accepted: %v", err)
 		}
