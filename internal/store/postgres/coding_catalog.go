@@ -12,13 +12,16 @@ import (
 // remains outside this runtime's trust boundary.
 func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 	type column struct{ name, typ, defaultExpr string }
-	type check struct{ name string; allowed []string }
+	type check struct {
+		name    string
+		allowed []string
+	}
 	type key struct{ name, kind, local, target, remote string }
 	type relationSpec struct {
-		table string
+		table   string
 		columns []column
-		checks []check
-		keys []key
+		checks  []check
+		keys    []key
 	}
 	specs := []relationSpec{
 		{
