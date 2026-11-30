@@ -147,3 +147,71 @@ func readModelReceipt(ctx context.Context, q checkpointQueryer, checkpoints, rec
 	}
 	return ModelReceipt{OutputSHA256: *digest, OutputTokens: *tokens, RecordedAt: *recorded}, nil
 }
+
+// ModelObservationState describes persisted observations, not Run status,
+// provider execution or dispatch permission.
+type ModelObservationState string
+
+const (
+	ModelObservationUnrecorded     ModelObservationState = "UNRECORDED"
+	ModelObservationUnknown        ModelObservationState = "UNKNOWN"
+	ModelObservationRecorded       ModelObservationState = "RECORDED"
+	ModelObservationLegacyRecorded ModelObservationState = "LEGACY_RECORDED"
+)
+
+// ModelObservation is a point-in-time local evidence projection. A zero
+// Receipt accompanies UNRECORDED/UNKNOWN; neither proves no provider effect.
+type ModelObservation struct {
+	State   ModelObservationState
+	Receipt ModelReceipt
+}
+
+// InspectDisposableModelObservation reads the exact checkpoint, reservation
+// and receipt in a single PostgreSQL statement snapshot. It performs no
+// writes or network calls and cannot authorize a retry or a business outcome.
+func (s *Store) InspectDisposableModelObservation(ctx context.Context, cp run.CodingCheckpoint) (ModelObservation, error) {
+	if !validModelCheckpoint(cp) {
+		return ModelObservation{}, ErrModelReceiptDenied
+	}
+	_, outbox, checkpoints, receipts, err := s.modelReceiptRelations()
+	if err != nil {
+		return ModelObservation{}, err
+	}
+	var profile, digest *string
+	var tokens *int
+	var recorded *time.Time
+	err = s.pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT q.request_profile, m.output_sha256, m.output_tokens, m.recorded_at
+		FROM %s c LEFT JOIN %s q USING (run_id)
+		LEFT JOIN %s m USING (run_id) WHERE %s
+	`, checkpoints, s.modelRequestRelation(), receipts, fmt.Sprintf(modelReceiptBinding, outbox)), modelReceiptArgs(cp)...).
+		Scan(&profile, &digest, &tokens, &recorded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ModelObservation{}, ErrModelReceiptDenied
+	}
+	if err != nil {
+		return ModelObservation{}, run.ErrRepositoryUnavailable
+	}
+	if profile != nil && *profile != "fixed-greeting/v1" {
+		return ModelObservation{}, run.ErrRepositoryUnavailable
+	}
+	if digest == nil && tokens == nil && recorded == nil {
+		state := ModelObservationUnrecorded
+		if profile != nil {
+			state = ModelObservationUnknown
+		}
+		return ModelObservation{State: state}, nil
+	}
+	if digest == nil || tokens == nil || recorded == nil || !modelOutputDigest.MatchString(*digest) ||
+		*tokens < 1 || *tokens > 24 || recorded.IsZero() {
+		return ModelObservation{}, run.ErrRepositoryUnavailable
+	}
+	state := ModelObservationRecorded
+	if profile == nil {
+		state = ModelObservationLegacyRecorded
+	}
+	return ModelObservation{
+		State:   state,
+		Receipt: ModelReceipt{OutputSHA256: *digest, OutputTokens: *tokens, RecordedAt: *recorded},
+	}, nil
+}

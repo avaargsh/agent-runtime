@@ -37,6 +37,9 @@ func testDisposableModelReceipt(t *testing.T, legacy bool) {
 		t.Fatal(err)
 	}
 	digest := strings.Repeat("a", 64)
+	if _, err := store.InspectDisposableModelObservation(ctx, cp); !errors.Is(err, postgres.ErrModelReceiptDenied) {
+		t.Fatalf("unverified start exposed observation: %v", err)
+	}
 	if _, err := store.ReadDisposableModelReceipt(ctx, cp); !errors.Is(err, postgres.ErrModelReceiptDenied) {
 		t.Fatalf("unverified start must not report receipt absence: %v", err)
 	}
@@ -55,6 +58,7 @@ func testDisposableModelReceipt(t *testing.T, legacy bool) {
 	if _, err := store.ReadDisposableModelReceipt(ctx, cp); !errors.Is(err, postgres.ErrModelReceiptAbsent) {
 		t.Fatalf("exact binding without receipt must report absence: %v", err)
 	}
+	assertModelObservation(t, ctx, store, cp, postgres.ModelObservationUnrecorded, postgres.ModelReceipt{})
 	for _, wrong := range []run.CodingCheckpoint{
 		func() run.CodingCheckpoint { v := cp; v.TenantID += "-other"; return v }(),
 		func() run.CodingCheckpoint { v := cp; v.ExecutionID = uuid.NewString(); return v }(),
@@ -62,6 +66,9 @@ func testDisposableModelReceipt(t *testing.T, legacy bool) {
 		func() run.CodingCheckpoint { v := cp; v.TurnID = uuid.NewString(); return v }(),
 		func() run.CodingCheckpoint { v := cp; v.InputDigest = "sha256:" + strings.Repeat("b", 64); return v }(),
 	} {
+		if _, err := store.InspectDisposableModelObservation(ctx, wrong); !errors.Is(err, postgres.ErrModelReceiptDenied) {
+			t.Fatalf("wrong checkpoint exposed observation: %v", err)
+		}
 		if _, err := store.ReadDisposableModelReceipt(ctx, wrong); !errors.Is(err, postgres.ErrModelReceiptDenied) {
 			t.Fatalf("wrong checkpoint must not report absence: %v", err)
 		}
@@ -94,6 +101,7 @@ func testDisposableModelReceipt(t *testing.T, legacy bool) {
 		if err != nil || !reserved {
 			t.Fatalf("reserve observation: %t (%v)", reserved, err)
 		}
+		assertModelObservation(t, ctx, store, cp, postgres.ModelObservationUnknown, postgres.ModelReceipt{})
 		first, err = store.RecordDisposableModelReceipt(ctx, cp, digest, 19)
 		if err != nil {
 			t.Fatal(err)
@@ -103,6 +111,11 @@ func testDisposableModelReceipt(t *testing.T, legacy bool) {
 		t.Fatalf("invalid receipt: %+v", first)
 	}
 	reopened := postgres.New(pool)
+	wantState := postgres.ModelObservationRecorded
+	if legacy {
+		wantState = postgres.ModelObservationLegacyRecorded
+	}
+	assertModelObservation(t, ctx, reopened, cp, wantState, first)
 	if reserved, err := reopened.ReserveDisposableModelObservation(ctx, cp); err != nil || reserved {
 		t.Fatalf("existing receipt must block a new reservation: %t (%v)", reserved, err)
 	}
@@ -130,6 +143,14 @@ func testDisposableModelReceipt(t *testing.T, legacy bool) {
 		Scan(&count, &requests, &effects, &status)
 	if err != nil || count != 1 || requests != wantRequests || effects != 0 || status != "QUEUED" {
 		t.Fatalf("unexpected receipt/request/effect/Run state: %d/%d/%d/%s (%v)", count, requests, effects, status, err)
+	}
+}
+
+func assertModelObservation(t *testing.T, ctx context.Context, store *postgres.Store, cp run.CodingCheckpoint, state postgres.ModelObservationState, receipt postgres.ModelReceipt) {
+	t.Helper()
+	got, err := store.InspectDisposableModelObservation(ctx, cp)
+	if err != nil || got.State != state || got.Receipt != receipt {
+		t.Fatalf("observation: %+v (%v), want %s / %+v", got, err, state, receipt)
 	}
 }
 
@@ -191,6 +212,7 @@ func TestDisposableModelObservationReservation(t *testing.T) {
 	if _, err := store.ReadDisposableModelReceipt(ctx, cp); !errors.Is(err, postgres.ErrModelReceiptAbsent) {
 		t.Fatalf("reservation alone must not create a receipt: %v", err)
 	}
+	assertModelObservation(t, ctx, postgres.New(pool), cp, postgres.ModelObservationUnknown, postgres.ModelReceipt{})
 	for _, statement := range []string{
 		"UPDATE runtime_coding_model_requests SET request_profile=request_profile",
 		"DELETE FROM runtime_coding_model_requests",
