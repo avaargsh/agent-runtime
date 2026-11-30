@@ -36,6 +36,18 @@ jobs:
       # Exercise the root Makefile. This does not replace the checks above or below.
       - name: Makefile lint and build
         run: make lint build
+      - name: Reject a linked Makefile output directory
+        run: |
+          make clean
+          outside="$(mktemp -d "$RUNNER_TEMP/make-output.XXXXXX")"
+          trap 'rm -f bin; rmdir "$outside"' EXIT
+          ln -s "$outside" bin
+          if make build >"$RUNNER_TEMP/make-output.log" 2>&1; then
+            echo "make build unexpectedly accepted a symbolic link" >&2
+            exit 1
+          fi
+          grep -F 'error: bin/ must not be a symbolic link' "$RUNNER_TEMP/make-output.log"
+          test -z "$(ls -A "$outside")"
       - name: Run tests with race detector
         run: go test -race -count=1 ./...
       - name: Vet

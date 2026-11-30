@@ -87,7 +87,8 @@ test: require-go
 	go test -race -count=1 ./...
 
 build: require-go
-	mkdir -p $(BIN_DIR)
+	@if [ -L "$(BIN_DIR)" ]; then printf '%s\n' "error: $(BIN_DIR)/ must not be a symbolic link" >&2; exit 1; fi
+	mkdir -p "$(BIN_DIR)"
 	@set -e; \
 	found=0; \
 	for dir in cmd/*; do \
