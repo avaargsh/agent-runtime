@@ -128,8 +128,11 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 			WHERE c.conrelid=pg_catalog.to_regclass(pg_catalog.format('%I.%I',current_schema(),$1::text))
 			  AND c.contype='c' AND c.convalidated
 			  AND NOT c.condeferrable AND NOT c.condeferred AND c.conislocal`, spec.table).Scan(&sources)
-		if err != nil || len(sources) != len(spec.checks) {
-			return fmt.Errorf("Coding CHECK catalog drift %s: count=%d: %w", spec.table, len(sources), err)
+		if err != nil {
+			return fmt.Errorf("read Coding CHECK catalog %s: %w", spec.table, err)
+		}
+		if len(sources) != len(spec.checks) {
+			return fmt.Errorf("Coding CHECK catalog drift %s: count=%d", spec.table, len(sources))
 		}
 		used := make([]bool, len(sources))
 		for _, c := range spec.checks {
@@ -138,7 +141,7 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 				if used[i] {
 					continue
 				}
-				normalized := strings.NewReplacer("(", "", ")", "", " ", "", "\\n", "", "\\t", "", "\\r", "", "::text", "", "::uuid", "").Replace(source)
+				normalized := strings.NewReplacer("(", "", ")", "", " ", "", "\n", "", "\t", "", "\r", "", "::text", "", "::uuid", "").Replace(source)
 				for _, expected := range c.allowed {
 					if normalized == expected {
 						used[i] = true
