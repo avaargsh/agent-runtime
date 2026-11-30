@@ -469,6 +469,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_cancel_requests", "runtime_coding_cancel_request"); err != nil {
 		return err
 	}
+	// The immutable Coding tables also require their exact v17-v19 column,
+	// CHECK and key bindings, not only enabled mutation triggers.
+	if err := verifyCodingStructure(ctx, tx); err != nil {
+		return err
+	}
 	if err := verifyCircuitBreakerTransitionCatalog(ctx, tx); err != nil {
 		return err
 	}
