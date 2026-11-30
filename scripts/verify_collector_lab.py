@@ -15,6 +15,15 @@ def main():
     assert match, "missing SDK accepted span identity"
     for name in ("accepted", "wrong-token", "untrusted-ca"):
         assert f"--- PASS: TestRuntimeRealCollectorLab/runtime.collector.lab.{name}" in log, name
+    # A receiver may echo authorization metadata in a denial message.
+    # Check the actual SDK/client log, not GitHub's masked log display.
+    for forbidden in (
+        "test-only-runtime-token-0123456789abcdef",
+        "wrong-test-token-0123456789abcdef",
+        "scheme or token does not match",
+    ):
+        assert forbidden not in log, "untrusted credential or denial text leaked into client log"
+    assert log.count("Runtime OTLP span export failed") >= 2, "missing sanitized failure signals"
     records = [json.loads(line) for line in trace_file.read_text().splitlines() if line.strip()]
     spans = [
         (resource, span)
