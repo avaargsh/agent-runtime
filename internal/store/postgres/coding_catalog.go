@@ -119,22 +119,34 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 				return fmt.Errorf("Coding column drift: %s.%s", spec.table, c.name)
 			}
 		}
+		// Match the complete normalized predicates instead of assuming a
+		// PostgreSQL-generated CHECK constraint name. Column-level CHECKs
+		// may be assigned different names when referencing multiple columns.
+		var sources []string
+		err = db.QueryRow(ctx, `SELECT pg_catalog.array_agg(pg_catalog.pg_get_expr(c.conbin,c.conrelid) ORDER BY c.conname)
+			FROM pg_catalog.pg_constraint c
+			WHERE c.conrelid=pg_catalog.to_regclass(pg_catalog.format('%I.%I',current_schema(),$1::text))
+			  AND c.contype='c' AND c.convalidated
+			  AND NOT c.condeferrable AND NOT c.condeferred AND c.conislocal`, spec.table).Scan(&sources)
+		if err != nil || len(sources) != len(spec.checks) {
+			return fmt.Errorf("Coding CHECK catalog drift %s: count=%d: %w", spec.table, len(sources), err)
+		}
+		used := make([]bool, len(sources))
 		for _, c := range spec.checks {
-			var source string
-			err := db.QueryRow(ctx, `SELECT pg_catalog.pg_get_expr(c.conbin,c.conrelid)
-				FROM pg_catalog.pg_constraint c
-				WHERE c.conrelid=pg_catalog.to_regclass(pg_catalog.format('%I.%I',current_schema(),$1::text))
-				  AND c.conname=$2 AND c.contype='c' AND c.convalidated
-				  AND NOT c.condeferrable AND NOT c.condeferred AND c.conislocal`,
-				spec.table, c.name).Scan(&source)
-			if err != nil {
-				return fmt.Errorf("Coding CHECK missing or altered %s.%s: %w", spec.table, c.name, err)
-			}
-			normalized := strings.NewReplacer("(", "", ")", "", " ", "", "\n", "", "\t", "", "\r", "", "::text", "", "::uuid", "").Replace(source)
 			found := false
-			for _, expected := range c.allowed {
-				if normalized == expected {
-					found = true
+			for i, source := range sources {
+				if used[i] {
+					continue
+				}
+				normalized := strings.NewReplacer("(", "", ")", "", " ", "", "\\n", "", "\\t", "", "\\r", "", "::text", "", "::uuid", "").Replace(source)
+				for _, expected := range c.allowed {
+					if normalized == expected {
+						used[i] = true
+						found = true
+						break
+					}
+				}
+				if found {
 					break
 				}
 			}
