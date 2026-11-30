@@ -78,6 +78,8 @@ jobs:
           set -euo pipefail
           go test -race -count=1 -v -run '^TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation$' ./internal/store/postgres | tee "${RUNNER_TEMP}/coding-cancel-test.log"
           grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation ' "${RUNNER_TEMP}/coding-cancel-test.log"
+          grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation/recorded_request ' "${RUNNER_TEMP}/coding-cancel-test.log"
+          grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation/unrelated_request ' "${RUNNER_TEMP}/coding-cancel-test.log"
 
       - name: Real Temporal business continuation after a wake hint
         run: |

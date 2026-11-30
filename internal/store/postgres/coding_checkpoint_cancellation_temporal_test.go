@@ -49,6 +49,12 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	if os.Getenv("RUNTIME_TEMPORAL_INTEGRATION") != "1" {
 		t.Skip("requires real Temporal CLI dev server and PostgreSQL")
 	}
+	t.Run("recorded_request", func(t *testing.T) { runCodingCancellationFixture(t, false) })
+	t.Run("unrelated_request", func(t *testing.T) { runCodingCancellationFixture(t, true) })
+}
+
+func runCodingCancellationFixture(t *testing.T, unrelated bool) {
+	t.Helper()
 	pool, store := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -315,6 +321,15 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 		RequestId: got.RequestID,
 		Identity:  "coding-cancel-ack-probe",
 	}
+	if unrelated {
+		// The recorded command is never submitted in this case. A separate
+		// request closes the same disposable execution.
+		request.RequestId = uuid.NewString()
+		request.Identity = "unrelated-cancel-fixture"
+		if request.RequestId == got.RequestID {
+			t.Fatal("negative control requires a distinct cancellation request")
+		}
+	}
 	_, submitErr := sender.WorkflowService().RequestCancelWorkflowExecution(stepCtx, request)
 	sender.Close()
 	if submitErr != nil {
@@ -352,10 +367,12 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	// Replay the same command only against the already observed terminal
 	// execution. A closed execution may be reported as NotFound by this RPC;
 	// that error is never used as proof of cancellation.
-	_, err = observer.WorkflowService().RequestCancelWorkflowExecution(stepCtx, request)
-	var closed *serviceerror.NotFound
-	if err != nil && !errors.As(err, &closed) {
-		t.Fatalf("unexpected response replaying the same cancellation request: %v", err)
+	if !unrelated {
+		_, err = observer.WorkflowService().RequestCancelWorkflowExecution(stepCtx, request)
+		var closed *serviceerror.NotFound
+		if err != nil && !errors.As(err, &closed) {
+			t.Fatalf("unexpected response replaying the same cancellation request: %v", err)
+		}
 	}
 	history := observer.GetWorkflowHistory(stepCtx, receipt.WorkflowID, dispatch.ExecutionID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var requested, canceled int
@@ -424,5 +441,9 @@ func TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation(t *testing.T
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("expected a single probe activity, got %d", got)
 	}
-	t.Log("Temporal CANCELED after lost ACK and same-request replay; Worker observed cancellation; same Coding checkpoint and business Run still QUEUED; no execution outbox entry")
+	if unrelated {
+		t.Log("Distinct unrecorded cancellation closed the same execution; correlation returned the recorded request, not causal authority; business Run remains QUEUED; no execution outbox entry")
+	} else {
+		t.Log("Temporal CANCELED after lost ACK and same-request replay; Worker observed cancellation; same Coding checkpoint and business Run still QUEUED; no execution outbox entry")
+	}
 }
