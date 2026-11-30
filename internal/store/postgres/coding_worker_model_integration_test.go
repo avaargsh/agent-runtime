@@ -8,16 +8,19 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/startdispatch"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 	"github.com/jackc/pgx/v5"
@@ -36,12 +39,45 @@ func TestCodingWorkerRecordsFixedModelReceipt(t *testing.T) {
 	if os.Getenv("RUNTIME_TEMPORAL_INTEGRATION") != "1" || os.Getenv("RUNTIME_CODING_MODEL_TEST") != "1" {
 		t.Skip("requires explicitly provisioned local PostgreSQL, Temporal and Gateway model")
 	}
-	t.Run("committed", func(t *testing.T) { runCodingWorkerCrashFixture(t, false) })
-	t.Run("unknown", func(t *testing.T) { runCodingWorkerCrashFixture(t, true) })
+	endpoint := os.Getenv("RUNTIME_CODING_MODEL_URL")
+	t.Run("committed", func(t *testing.T) { runCodingWorkerCrashFixture(t, endpoint, false) })
+	t.Run("unknown", func(t *testing.T) { runCodingWorkerCrashFixture(t, endpoint, true) })
 }
 
-func runCodingWorkerCrashFixture(t *testing.T, beforeReceipt bool) {
-	endpoint := os.Getenv("RUNTIME_CODING_MODEL_URL")
+// This deterministic HTTP response is synthetic. The Worker, PostgreSQL,
+// Temporal and process SIGKILL are real; no inference or billing is claimed.
+func TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture(t *testing.T) {
+	if os.Getenv("RUNTIME_TEMPORAL_INTEGRATION") != "1" {
+		t.Skip("requires real disposable PostgreSQL and Temporal")
+	}
+	for _, tc := range []struct {
+		name          string
+		beforeReceipt bool
+	}{
+		{"committed", false},
+		{"unknown", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				if req.Method != http.MethodPost || req.URL.Path != "/v1/chat/completions" {
+					http.Error(w, "unexpected fixture request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"model":"local-smollm2","choices":[{"finish_reason":"stop","message":{"content":"Hello!"}}],"usage":{"completion_tokens":3}}`)
+			}))
+			defer server.Close()
+			runCodingWorkerCrashFixture(t, server.URL+"/v1/chat/completions", tc.beforeReceipt)
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("observed %d HTTP calls, want one", got)
+			}
+		})
+	}
+}
+
+func runCodingWorkerCrashFixture(t *testing.T, endpoint string, beforeReceipt bool) {
 	if !validFixedModelEndpoint(endpoint) {
 		t.Fatal("only the fixed loopback chat-completions endpoint is allowed")
 	}
@@ -55,13 +91,7 @@ func runCodingWorkerCrashFixture(t *testing.T, beforeReceipt bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Test-only relation in the isolated schema, not a Runtime migration.
-	if _, err := pool.Exec(ctx, `CREATE TABLE fixture_worker_model_receipts (
-		run_id uuid PRIMARY KEY, execution_id uuid NOT NULL,
-		output_sha256 text NOT NULL, output_tokens integer NOT NULL CHECK (output_tokens > 0))`); err != nil {
-		t.Fatal(err)
-	}
-
+	// The request fence remains test-only. Receipts use the v20 Runtime store.
 	if _, err := pool.Exec(ctx, `CREATE TABLE fixture_worker_model_requests (run_id uuid PRIMARY KEY, execution_id uuid NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
@@ -119,13 +149,17 @@ waitForCommit:
 	}
 	var committedHash string
 	var committedTokens int
-	err = pool.QueryRow(ctx, `SELECT output_sha256,output_tokens FROM fixture_worker_model_receipts
-		WHERE run_id=$1::uuid AND execution_id=$2::uuid`, bound.RunID, bound.ExecutionID).Scan(&committedHash, &committedTokens)
+	var committedAt time.Time
+	var committedAttempt, committedTurn string
+	err = pool.QueryRow(ctx, `SELECT m.output_sha256,m.output_tokens,m.recorded_at,cp.attempt_id::text,cp.turn_id::text
+		FROM runtime_coding_model_receipts m JOIN runtime_coding_checkpoints cp USING (run_id)
+		WHERE m.run_id=$1::uuid AND cp.execution_id=$2::uuid`, bound.RunID, bound.ExecutionID).
+		Scan(&committedHash, &committedTokens, &committedAt, &committedAttempt, &committedTurn)
 	if beforeReceipt {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("a receipt was visible before the intended crash: %v", err)
 		}
-	} else if err != nil || len(committedHash) != 64 || committedTokens <= 0 {
+	} else if err != nil || len(committedHash) != 64 || committedTokens <= 0 || committedAt.IsZero() || committedAttempt == "" || committedTurn == "" {
 		t.Fatalf("model receipt marker preceded a valid database commit: %v", err)
 	}
 	if err := child.Process.Kill(); err != nil {
@@ -154,7 +188,7 @@ waitForCommit:
 		var state string
 		var recorded, attempted, checkpoints, effects int
 		err := pool.QueryRow(ctx, `SELECT status,
-		  (SELECT count(*) FROM fixture_worker_model_receipts),
+		  (SELECT count(*) FROM runtime_coding_model_receipts),
 		  (SELECT count(*) FROM fixture_worker_model_requests WHERE run_id=$1::uuid AND execution_id=$2::uuid),
 		  (SELECT count(*) FROM runtime_coding_checkpoints WHERE run_id=$1::uuid AND execution_id=$2::uuid),
 		  (SELECT count(*) FROM runtime_execution_outbox)
@@ -171,53 +205,64 @@ waitForCommit:
 		t.Fatal(runErr)
 	}
 	if completed.RunID != receipt.RunID || completed.ExecutionID != bound.ExecutionID ||
-		completed.AttemptID == "" || completed.TurnID == "" {
+		completed.AttemptID != committedAttempt || completed.TurnID != committedTurn {
 		t.Fatalf("fixture completion binding changed: %+v", completed)
 	}
 	var hash, state string
 	var tokens, count, effects, requested int
+	var recordedAt time.Time
 	err = pool.QueryRow(ctx, `
-		SELECT f.output_sha256,f.output_tokens,r.status,
-		  (SELECT count(*) FROM fixture_worker_model_receipts),
+		SELECT f.output_sha256,f.output_tokens,f.recorded_at,r.status,
+		  (SELECT count(*) FROM runtime_coding_model_receipts),
 		  (SELECT count(*) FROM runtime_execution_outbox),
-          (SELECT count(*) FROM fixture_worker_model_requests)
-		FROM fixture_worker_model_receipts f JOIN runs r ON r.run_id=f.run_id
-		JOIN runtime_coding_checkpoints cp ON cp.run_id=f.run_id AND cp.execution_id=f.execution_id
-		WHERE f.run_id=$1::uuid AND f.execution_id=$2::uuid
+		  (SELECT count(*) FROM fixture_worker_model_requests)
+		FROM runtime_coding_model_receipts f JOIN runs r ON r.run_id=f.run_id
+		JOIN runtime_coding_checkpoints cp ON cp.run_id=f.run_id
+		WHERE f.run_id=$1::uuid AND cp.execution_id=$2::uuid
 		  AND cp.attempt_id=$3::uuid AND cp.turn_id=$4::uuid`,
-		completed.RunID, completed.ExecutionID, completed.AttemptID, completed.TurnID).Scan(&hash, &tokens, &state, &count, &effects, &requested)
-	if err != nil || hash != committedHash || tokens != committedTokens || state != "QUEUED" || count != 1 || effects != 0 || requested != 1 {
+		completed.RunID, completed.ExecutionID, completed.AttemptID, completed.TurnID).Scan(&hash, &tokens, &recordedAt, &state, &count, &effects, &requested)
+	if err != nil || hash != committedHash || tokens != committedTokens || !recordedAt.Equal(committedAt) || state != "QUEUED" || count != 1 || effects != 0 || requested != 1 {
 		t.Fatalf("unexpected model receipt or side-effect state: hash=%q tokens=%d state=%s count=%d effects=%d requested=%d (%v)",
 			hash, tokens, state, count, effects, requested, err)
 	}
-	t.Logf("Replacement Worker reused one durable fixture model receipt (%d generated tokens); business Run remains QUEUED.", tokens)
+	t.Logf("Replacement Worker reused one durable v20 model receipt (%d generated tokens); business Run remains QUEUED.", tokens)
 }
 
 func newCodingModelWorker(c client.Client, pool *pgxpool.Pool, store *postgres.Store, bound startdispatch.Result, endpoint, marker string, beforeReceipt bool) worker.Worker {
 	w := worker.New(c, startdispatch.DevelopmentQueue, worker.Options{})
 	w.RegisterWorkflowWithOptions(startdispatch.AdmissionProbe, workflow.RegisterOptions{Name: startdispatch.DevelopmentWorkflow})
 	w.RegisterActivityWithOptions(func(ctx context.Context, input startdispatch.ProbeInput) (startdispatch.ProbeResult, error) {
-		checkpoint, err := prepareCheckpointProbe(ctx, store, input)
-		if err != nil {
-			return checkpoint, err
+		info := activity.GetInfo(ctx)
+		if info.WorkflowType == nil || info.WorkflowType.Name != startdispatch.DevelopmentWorkflow ||
+			info.WorkflowExecution.ID != input.WorkflowID {
+			return startdispatch.ProbeResult{}, startdispatch.ErrExecutionConflict
 		}
+		full, err := store.PrepareDisposableCoding(ctx, run.AcceptedCodingRef{
+			TenantID: input.TenantID, RunID: input.RunID, WorkflowID: input.WorkflowID,
+			RunIntentID: input.RunIntentID, RequestDigest: input.RequestDigest,
+		}, info.WorkflowExecution.RunID)
+		if err != nil {
+			return startdispatch.ProbeResult{}, err
+		}
+		checkpoint := startdispatch.ProbeResult{RunID: full.RunID, ExecutionID: full.ExecutionID,
+			AttemptID: full.AttemptID, TurnID: full.TurnID}
 		if !bound.Delivered || checkpoint.RunID != bound.RunID || checkpoint.ExecutionID != bound.ExecutionID {
 			return checkpoint, errors.New("fixed model fixture did not receive the verified start binding")
 		}
-		var existingExecution string
-		err = pool.QueryRow(ctx, `SELECT execution_id::text FROM fixture_worker_model_receipts
-			WHERE run_id=$1::uuid`, checkpoint.RunID).Scan(&existingExecution)
+		_, err = store.ReadDisposableModelReceipt(ctx, full)
 		if err == nil {
-			if existingExecution != checkpoint.ExecutionID {
-				return checkpoint, errors.New("prior model receipt belongs to another execution")
-			}
 			return checkpoint, nil
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
+		if !errors.Is(err, postgres.ErrModelReceiptDenied) {
 			return checkpoint, err
 		}
+		// Absence or denied binding alone cannot authorize dispatch. Only the
+		// isolated fixture's original exclusive request fence can start its
+		// fixed call, and a preexisting receipt with a different binding blocks it.
 		started, err := pool.Exec(ctx, `INSERT INTO fixture_worker_model_requests (run_id,execution_id)
-			VALUES ($1::uuid,$2::uuid) ON CONFLICT (run_id) DO NOTHING`, checkpoint.RunID, checkpoint.ExecutionID)
+			SELECT $1::uuid,$2::uuid
+			WHERE NOT EXISTS (SELECT 1 FROM runtime_coding_model_receipts WHERE run_id=$1::uuid)
+			ON CONFLICT (run_id) DO NOTHING`, checkpoint.RunID, checkpoint.ExecutionID)
 		if err != nil {
 			return checkpoint, err
 		}
@@ -234,9 +279,7 @@ func newCodingModelWorker(c client.Client, pool *pgxpool.Pool, store *postgres.S
 		if beforeReceipt {
 			return pauseCodingModelWorker(ctx, marker, checkpoint)
 		}
-		_, err = pool.Exec(ctx, `INSERT INTO fixture_worker_model_receipts
-			(run_id,execution_id,output_sha256,output_tokens) VALUES ($1::uuid,$2::uuid,$3,$4)`,
-			checkpoint.RunID, checkpoint.ExecutionID, digest, tokens)
+		_, err = store.RecordDisposableModelReceipt(ctx, full, digest, tokens)
 		if err != nil || marker == "" {
 			return checkpoint, err
 		}

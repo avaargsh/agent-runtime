@@ -81,6 +81,15 @@ jobs:
           grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation/recorded_request ' "${RUNNER_TEMP}/coding-cancel-test.log"
           grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation/unrelated_request ' "${RUNNER_TEMP}/coding-cancel-test.log"
 
+      - name: Real Worker recovery with durable v20 model receipt and local HTTP fixture
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/agent_runtime_test?sslmode=disable
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture$' ./internal/store/postgres | tee "${RUNNER_TEMP}/model-receipt-test.log"
+          grep -Fq -- '--- PASS: TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture/committed ' "${RUNNER_TEMP}/model-receipt-test.log"
+          grep -Fq -- '--- PASS: TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture/unknown ' "${RUNNER_TEMP}/model-receipt-test.log"
+
       - name: Real Temporal business continuation after a wake hint
         run: |
           set -euo pipefail
