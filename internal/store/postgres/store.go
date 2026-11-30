@@ -460,6 +460,15 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("record pre-bind Coding cancellation request migration: %w", err)
 		}
 	}
+	// Applied Coding migrations do not prove the immutable fact triggers
+	// are still enabled and bound to the expected function. Re-attest on
+	// every startup, including already-migrated databases.
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_checkpoints", "runtime_coding_checkpoint"); err != nil {
+		return err
+	}
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_cancel_requests", "runtime_coding_cancel_request"); err != nil {
+		return err
+	}
 	if err := verifyCircuitBreakerTransitionCatalog(ctx, tx); err != nil {
 		return err
 	}
