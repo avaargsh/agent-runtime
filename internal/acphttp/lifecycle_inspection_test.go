@@ -30,7 +30,7 @@ func TestOptInLifecycleInspection(t *testing.T) {
 	st := &lifecycleStore{fakeStore: &fakeStore{}, status: run.StatusQueued,
 		receipt: run.IntentReceipt{TenantID: "t-1", RunIntentID: intentID,
 			RequestDigest: "sha256:" + strings.Repeat("a", 64),
-			RunID: "11111111-1111-4111-8111-222222222222", WorkflowID: "agent-run/v1/11111111-1111-4111-8111-222222222222"}}
+			RunID:         "11111111-1111-4111-8111-222222222222", WorkflowID: "agent-run/v1/11111111-1111-4111-8111-222222222222"}}
 	principal := `"principal_context":{"version":"acp-principal/v1","project_id":"project-1","subject_id":"subject-1","actor_id":"actor-1","policy_revision":"rev-1","config_digest":"sha256:` + strings.Repeat("b", 64) + `"}`
 	payload := strings.TrimSuffix(body(), "}") + "," + principal + "}"
 	path := "/internal/v2/run-intents:inspect-lifecycle"
@@ -73,7 +73,7 @@ func TestOptInLifecycleInspection(t *testing.T) {
 		{http.MethodPost, path, payload, true, true, http.StatusUnauthorized},
 		{http.MethodGet, path, payload, true, false, http.StatusMethodNotAllowed},
 		{http.MethodPost, "/internal/v2/run-intents:accept", payload, true, false, http.StatusNotFound},
-		{http.MethodPost, path+"?x=1", payload, true, false, http.StatusBadRequest},
+		{http.MethodPost, path + "?x=1", payload, true, false, http.StatusBadRequest},
 		{http.MethodPost, path, body(), true, false, http.StatusBadRequest},
 		{http.MethodPost, path, strings.Replace(payload, `"tenant_id":"t-1"`, `"tenant_id":"t-2"`, 1), true, false, http.StatusForbidden},
 	} {
