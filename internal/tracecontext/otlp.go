@@ -56,7 +56,7 @@ func NewOTLPWorkerTracing(ctx context.Context, endpoint, token string, roots *x5
 		_ = conn.Close()
 		return disabled, noShutdown, errors.New("cannot initialize Runtime OTLP exporter")
 	}
-	provider, err := NewWorkerTracerProvider(exporter)
+	provider, err := NewWorkerTracerProvider(safeSpanExporter{next: exporter})
 	if err != nil {
 		_ = exporter.Shutdown(ctx)
 		_ = conn.Close()
