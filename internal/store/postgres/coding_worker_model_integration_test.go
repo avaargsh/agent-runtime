@@ -353,6 +353,7 @@ waitForCommit:
 			hash, tokens, state, count, effects, requested, err)
 	}
 	t.Logf("Replacement Worker reused one durable v20 model receipt (%d generated tokens); business Run remains QUEUED.", tokens)
+	t.Logf("RUNTIME_MODEL_RECEIPT_BOUND: run_id=%s output_sha256=%s", receipt.RunID, hash)
 }
 
 func newCodingModelWorker(c client.Client, store *postgres.Store, bound startdispatch.Result, endpoint, marker string, beforeReceipt bool) worker.Worker {
