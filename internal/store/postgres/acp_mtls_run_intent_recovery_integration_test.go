@@ -40,7 +40,7 @@ func TestAuthenticatedACPRecoversSameRunAfterRuntimeHandlerAndPoolRestart(t *tes
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	caCert, caPool, serverCert, clientCert := recoveryMTLSCertificates(t)
+	caCert, caPool, serverCert, clientCert := recoveryMTLSCertificates(t, nil, []string{recoveryACPWorkloadID})
 	newServer := func(handler http.Handler) *httptest.Server {
 		t.Helper()
 		server := httptest.NewUnstartedServer(handler)
@@ -225,7 +225,7 @@ func TestAuthenticatedACPRecoversSameRunAfterRuntimeHandlerAndPoolRestart(t *tes
 	_ = caCert // keep the parsed root explicit in this test's trust setup.
 }
 
-func recoveryMTLSCertificates(t *testing.T) (*x509.Certificate, *x509.CertPool, tls.Certificate, tls.Certificate) {
+func recoveryMTLSCertificates(t *testing.T, serverIDs, clientIDs []string) (*x509.Certificate, *x509.CertPool, tls.Certificate, tls.Certificate) {
 	t.Helper()
 	now := time.Now()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -275,8 +275,8 @@ func recoveryMTLSCertificates(t *testing.T) (*x509.Certificate, *x509.CertPool, 
 	}
 
 	serverCert := issue(2, x509.ExtKeyUsageServerAuth, nil,
-		[]net.IP{net.ParseIP("127.0.0.1")}, nil)
+		[]net.IP{net.ParseIP("127.0.0.1")}, serverIDs)
 	clientCert := issue(3, x509.ExtKeyUsageClientAuth, nil, nil,
-		[]string{recoveryACPWorkloadID})
+		clientIDs)
 	return caCert, caPool, serverCert, clientCert
 }

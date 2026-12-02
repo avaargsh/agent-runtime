@@ -41,6 +41,7 @@ type issueMCPFixture struct {
 	endpoint, python, script, authority string
 	client                              *http.Client
 	crashMarker                         string
+	crashBeforeReceipt                  bool
 }
 
 func exactFixtureRoute(raw, scheme, path string) bool {
@@ -60,11 +61,24 @@ func loadIssueMCPFixture() (*issueMCPFixture, error) {
 		any = any || os.Getenv(name) != ""
 	}
 	if !any {
+		if os.Getenv("RUNTIME_ISSUE_MCP_CRASH_MARKER") != "" || os.Getenv("RUNTIME_ISSUE_MCP_CRASH_BEFORE_RECEIPT") != "" {
+			return nil, errors.New("MCP crash point requires a configured tool fixture")
+		}
 		return nil, nil
 	}
 	f := &issueMCPFixture{endpoint: endpoint, python: os.Getenv(issueMCPEnv[1]), script: os.Getenv(issueMCPEnv[2]), authority: os.Getenv(issueMCPEnv[3]), crashMarker: os.Getenv("RUNTIME_ISSUE_MCP_CRASH_MARKER")}
 	if f.crashMarker != "" && (!filepath.IsAbs(f.crashMarker) || os.Getenv("RUNTIME_MODEL_WORKER_CHILD") != "1") {
 		return nil, errors.New("invalid MCP crash marker")
+	}
+	switch os.Getenv("RUNTIME_ISSUE_MCP_CRASH_BEFORE_RECEIPT") {
+	case "":
+	case "true":
+		if f.crashMarker == "" || os.Getenv("RUNTIME_MODEL_LOCAL_TOOL_CHILD") != "1" {
+			return nil, errors.New("before-receipt crash point is local synthetic only")
+		}
+		f.crashBeforeReceipt = true
+	default:
+		return nil, errors.New("invalid MCP crash point")
 	}
 	if !exactFixtureRoute(f.endpoint, "http", "/mcp") || !exactFixtureRoute(f.authority, "https", "") {
 		return nil, errors.New("MCP fixture requires exact loopback routes")
@@ -249,20 +263,29 @@ func (f *issueMCPFixture) observe(ctx context.Context, pool *pgxpool.Pool, store
 	if _, err = store.ReadDisposableModelReceipt(ctx, cp); err != nil {
 		return fail("MCP_MODEL_RECEIPT")
 	}
+	// The synthetic failure lane stops after a successful provider response
+	// and current authority check, but before any receipt write.
+	if f.crashBeforeReceipt {
+		return f.pauseForCrash(ctx)
+	}
 	recorded, err := store.RecordDisposableIssueReceipt(ctx, cp, reservation.ToolExecutionID, got.Digest)
 	if err != nil || recorded.State != postgres.IssueObservationRecorded {
 		return fail("MCP_RECEIPT_UNKNOWN")
 	}
 	if f.crashMarker != "" {
 		// Pause strictly after PostgreSQL commit and before Activity ACK.
-		if err := os.WriteFile(f.crashMarker, []byte("ready"), 0600); err != nil {
-			return fail("MCP_CRASH_POINT")
-		}
-		<-ctx.Done()
-		return issueToolReceipt{}, ctx.Err()
+		return f.pauseForCrash(ctx)
 	}
 	return issueToolReceipt{RunID: bound.RunID, AttemptID: bound.AttemptID, TurnID: bound.TurnID,
 		IssueDigest: recorded.IssueDigest, ToolExecutionID: recorded.ToolExecutionID}, nil
+}
+
+func (f *issueMCPFixture) pauseForCrash(ctx context.Context) (issueToolReceipt, error) {
+	if err := os.WriteFile(f.crashMarker, []byte("ready"), 0600); err != nil {
+		return issueToolReceipt{}, temporal.NewNonRetryableApplicationError("disposable crash point unavailable", "MCP_CRASH_POINT", nil)
+	}
+	<-ctx.Done()
+	return issueToolReceipt{}, ctx.Err()
 }
 
 func TestIssueMCPProbeDoesNotRetryUnconfirmedRead(t *testing.T) {

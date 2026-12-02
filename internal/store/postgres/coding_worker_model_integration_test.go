@@ -100,7 +100,7 @@ func runCodingWorkerCrashFixture(t *testing.T, endpoint string, beforeReceipt bo
 	if err != nil {
 		t.Fatal(err)
 	}
-	runExistingModelWorkerRecovery(t, ctx, pool, store, existing, endpoint, beforeReceipt, false)
+	runExistingModelWorkerRecovery(t, ctx, pool, store, existing, endpoint, beforeReceipt, false, "")
 }
 
 // This opt-in driver consumes an existing ACP-admitted Coding Issue Run in
@@ -124,7 +124,7 @@ func TestExternalIssueModelWorkerRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runExistingModelWorkerRecovery(t, ctx, pool, store, receipt, endpoint, false, true)
+	runExistingModelWorkerRecovery(t, ctx, pool, store, receipt, endpoint, false, true, "")
 	var runs, starts, delivered, attempts, turns, requests, receipts, effects int
 	err = pool.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM runs),
@@ -179,7 +179,7 @@ func validateExistingModelRun(ctx context.Context, pool *pgxpool.Pool, store *po
 	return receipt, nil
 }
 
-func runExistingModelWorkerRecovery(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *postgres.Store, receipt run.IntentReceipt, endpoint string, beforeReceipt, external bool) {
+func runExistingModelWorkerRecovery(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *postgres.Store, receipt run.IntentReceipt, endpoint string, beforeReceipt, external bool, localToolCrash string) {
 	t.Helper()
 	server, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
 		CachedDownload: testsuite.CachedDownload{Version: "v1.10.0"},
@@ -198,7 +198,10 @@ func runExistingModelWorkerRecovery(t *testing.T, ctx context.Context, pool *pgx
 		t.Fatalf("start was not verified: %+v (%v)", bound, err)
 	}
 	tool, err := loadIssueMCPFixture()
-	if err != nil || (tool != nil && (!external || beforeReceipt)) {
+	localTool := localToolCrash == "committed" || localToolCrash == "unknown"
+	toolBeforeReceipt := localToolCrash == "unknown"
+	if err != nil || (localToolCrash != "" && !localTool) || (localTool && (external || tool == nil)) ||
+		(tool != nil && (beforeReceipt || (!external && !localTool))) {
 		t.Fatal("invalid opt-in Issue MCP fixture")
 	}
 	marker := filepath.Join(t.TempDir(), "worker-crash-point")
@@ -218,6 +221,9 @@ func runExistingModelWorkerRecovery(t *testing.T, ctx context.Context, pool *pgx
 	if external {
 		child.Env = append(child.Env, "RUNTIME_MODEL_EXTERNAL_CHILD=1",
 			"RUNTIME_ISSUE_DATABASE_URL="+os.Getenv("RUNTIME_ISSUE_DATABASE_URL"))
+	}
+	if localTool {
+		child.Env = append(child.Env, "RUNTIME_MODEL_LOCAL_TOOL_CHILD=1")
 	}
 	if tool != nil {
 		for _, key := range issueMCPEnv {
@@ -304,11 +310,15 @@ waitForCommit:
 	var committedTool postgres.IssueObservation
 	if tool != nil {
 		// The first process died after the model commit. A second OS process
-		// reuses that model receipt, commits the tool receipt, then dies before
-		// its Activity ACK. The final Worker must reuse both receipts.
+		// reuses that model receipt, observes the tool response, and dies
+		// before the receipt commit (synthetic UNKNOWN lane) or after it
+		// (ACK-loss lane). The final Worker must never reissue the call.
 		toolMarker := filepath.Join(t.TempDir(), "tool-crash-point")
 		toolChild := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCodingModelWorkerChild$")
 		toolChild.Env = append(append([]string{}, child.Env...), "RUNTIME_ISSUE_MCP_CRASH_MARKER="+toolMarker)
+		if toolBeforeReceipt {
+			toolChild.Env = append(toolChild.Env, "RUNTIME_ISSUE_MCP_CRASH_BEFORE_RECEIPT=true")
+		}
 		toolChild.Stdout, toolChild.Stderr = os.Stdout, os.Stderr
 		if err := toolChild.Start(); err != nil {
 			t.Fatal(err)
@@ -320,7 +330,7 @@ waitForCommit:
 		for {
 			select {
 			case err := <-toolDone:
-				t.Fatalf("second Worker exited before tool receipt commit: %v", err)
+				t.Fatalf("second Worker exited before tool crash point: %v", err)
 			case <-ctx.Done():
 				t.Fatal("second Worker did not reach tool crash point")
 			case <-tick.C:
@@ -330,8 +340,13 @@ waitForCommit:
 			}
 		}
 		committedTool, err = postgres.New(pool).InspectDisposableIssueObservation(ctx, cp)
-		if err != nil || committedTool.State != postgres.IssueObservationRecorded || committedTool.ToolExecutionID == "" || committedTool.RecordedAt.IsZero() {
-			t.Fatalf("tool marker preceded committed receipt: %+v (%v)", committedTool, err)
+		wantState := postgres.IssueObservationRecorded
+		if toolBeforeReceipt {
+			wantState = postgres.IssueObservationUnknown
+		}
+		if err != nil || committedTool.State != wantState || committedTool.ToolExecutionID == "" || committedTool.ReservedAt.IsZero() ||
+			committedTool.RecordedAt.IsZero() != toolBeforeReceipt {
+			t.Fatalf("tool marker did not bind the expected %s durable observation: %+v (%v)", wantState, committedTool, err)
 		}
 		if err := toolChild.Process.Kill(); err != nil {
 			t.Fatal(err)
@@ -382,12 +397,19 @@ waitForCommit:
 		t.Log("Replacement Worker retained MODEL_RECEIPT_UNKNOWN and made no new model request.")
 		return
 	}
-	if runErr != nil {
-		t.Fatal(runErr)
-	}
-	if completed.RunID != receipt.RunID || completed.ExecutionID != bound.ExecutionID ||
-		completed.AttemptID != committedAttempt || completed.TurnID != committedTurn {
-		t.Fatalf("fixture completion binding changed: %+v", completed)
+	if toolBeforeReceipt {
+		var app *temporal.ApplicationError
+		if !errors.As(runErr, &app) || app.Type() != "MCP_RECEIPT_UNKNOWN" || !app.NonRetryable() || observation.Tool != nil {
+			t.Fatalf("expected non-retryable MCP_RECEIPT_UNKNOWN, not a business outcome: %v", runErr)
+		}
+	} else {
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+		if completed.RunID != receipt.RunID || completed.ExecutionID != bound.ExecutionID ||
+			completed.AttemptID != committedAttempt || completed.TurnID != committedTurn {
+			t.Fatalf("fixture completion binding changed: %+v", completed)
+		}
 	}
 	var hash, state string
 	var tokens, count, effects, requested int
@@ -401,7 +423,7 @@ waitForCommit:
 		JOIN runtime_coding_checkpoints cp ON cp.run_id=f.run_id
 		WHERE f.run_id=$1::uuid AND cp.execution_id=$2::uuid
 		  AND cp.attempt_id=$3::uuid AND cp.turn_id=$4::uuid`,
-		completed.RunID, completed.ExecutionID, completed.AttemptID, completed.TurnID).Scan(&hash, &tokens, &recordedAt, &state, &count, &effects, &requested)
+		cp.RunID, cp.ExecutionID, cp.AttemptID, cp.TurnID).Scan(&hash, &tokens, &recordedAt, &state, &count, &effects, &requested)
 	if err != nil || hash != committedHash || tokens != committedTokens || !recordedAt.Equal(committedAt) || state != "QUEUED" || count != 1 || effects != 0 || requested != 1 {
 		t.Fatalf("unexpected model receipt or side-effect state: hash=%q tokens=%d state=%s count=%d effects=%d requested=%d (%v)",
 			hash, tokens, state, count, effects, requested, err)
@@ -415,16 +437,26 @@ waitForCommit:
 		}
 		issue, _, err := run.DecodeDisposableIssueInput(raw)
 		persisted, readErr := observer.InspectDisposableIssueObservation(ctx, cp)
-		if err != nil || readErr != nil || persisted != committedTool || observation.Tool == nil ||
-			*observation.Tool != (issueToolReceipt{RunID: completed.RunID, AttemptID: completed.AttemptID, TurnID: completed.TurnID, IssueDigest: issue.IssueSnapshotDigest, ToolExecutionID: persisted.ToolExecutionID}) {
-			t.Fatal("MCP Workflow result did not reuse the durable receipt after tool Worker SIGKILL")
+		if err != nil || readErr != nil || persisted != committedTool || persisted.IssueDigest != issue.IssueSnapshotDigest {
+			t.Fatal("tool recovery changed the durable observation after Worker SIGKILL")
+		}
+		wantReceipts := 1
+		if toolBeforeReceipt {
+			wantReceipts = 0
 		}
 		var toolRequests, toolReceipts int
-		if err := pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runtime_coding_issue_requests), (SELECT count(*) FROM runtime_coding_issue_receipts)").Scan(&toolRequests, &toolReceipts); err != nil || toolRequests != 1 || toolReceipts != 1 {
-			t.Fatalf("tool recovery duplicated durable facts: %d/%d (%v)", toolRequests, toolReceipts, err)
+		if err := pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runtime_coding_issue_requests), (SELECT count(*) FROM runtime_coding_issue_receipts)").Scan(&toolRequests, &toolReceipts); err != nil || toolRequests != 1 || toolReceipts != wantReceipts {
+			t.Fatalf("tool recovery changed durable facts: %d/%d (%v)", toolRequests, toolReceipts, err)
 		}
-		t.Logf("RUNTIME_ISSUE_MCP_RECEIPT_PASS: run_id=%s attempt_id=%s turn_id=%s issue_digest=%s tool_execution_id=%s", completed.RunID, completed.AttemptID, completed.TurnID, issue.IssueSnapshotDigest, persisted.ToolExecutionID)
-		t.Logf("RUNTIME_ISSUE_MCP_SIGKILL_RECOVERY_PASS: tool_execution_id=%s state=RECORDED", persisted.ToolExecutionID)
+		if toolBeforeReceipt {
+			t.Logf("RUNTIME_ISSUE_MCP_SIGKILL_RECOVERY_PASS: tool_execution_id=%s state=UNKNOWN", persisted.ToolExecutionID)
+		} else {
+			if observation.Tool == nil || *observation.Tool != (issueToolReceipt{RunID: completed.RunID, AttemptID: completed.AttemptID, TurnID: completed.TurnID, IssueDigest: issue.IssueSnapshotDigest, ToolExecutionID: persisted.ToolExecutionID}) {
+				t.Fatal("MCP Workflow result did not reuse the durable receipt after tool Worker SIGKILL")
+			}
+			t.Logf("RUNTIME_ISSUE_MCP_RECEIPT_PASS: run_id=%s attempt_id=%s turn_id=%s issue_digest=%s tool_execution_id=%s", completed.RunID, completed.AttemptID, completed.TurnID, issue.IssueSnapshotDigest, persisted.ToolExecutionID)
+			t.Logf("RUNTIME_ISSUE_MCP_SIGKILL_RECOVERY_PASS: tool_execution_id=%s state=RECORDED", persisted.ToolExecutionID)
+		}
 	} else if observation.Tool != nil {
 		t.Fatal("MCP observation unexpectedly enabled")
 	}
@@ -545,7 +577,8 @@ func TestCodingModelWorkerChild(t *testing.T) {
 	defer c.Close()
 	bound := startdispatch.Result{Delivered: true, RunID: os.Getenv("RUNTIME_MODEL_RUN_ID"), ExecutionID: os.Getenv("RUNTIME_MODEL_EXECUTION_ID")}
 	tool, err := loadIssueMCPFixture()
-	if err != nil || (tool != nil && os.Getenv("RUNTIME_MODEL_EXTERNAL_CHILD") != "1") {
+	if err != nil || (tool != nil && os.Getenv("RUNTIME_MODEL_EXTERNAL_CHILD") != "1" &&
+		os.Getenv("RUNTIME_MODEL_LOCAL_TOOL_CHILD") != "1") {
 		t.Fatal("invalid MCP Worker fixture")
 	}
 	w := newCodingModelWorker(c, pool, postgres.New(pool), bound, os.Getenv("RUNTIME_MODEL_ENDPOINT"), marker, os.Getenv("RUNTIME_MODEL_BEFORE_RECEIPT") == "true", tool)
