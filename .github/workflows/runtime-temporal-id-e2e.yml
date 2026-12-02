@@ -3,7 +3,13 @@ name: Runtime Temporal ID persistence (test-only)
 on:
   pull_request:
     paths:
+      # Cover storage and domain changes, not just the integration tests.
+      - "internal/store/postgres/**"
+      - "internal/run/**"
+      - "go.mod"
+      - "go.sum"
       - "internal/store/postgres/runtime_temporal_e2e_test.go"
+      - "internal/store/postgres/coding_checkpoint*_test.go"
       - "internal/store/postgres/runtime_start_outbox*"
       - "internal/store/postgres/development_start_dispatch_integration_test.go"
       - "internal/store/postgres/business_start_dispatch_integration_test.go"
@@ -66,6 +72,38 @@ jobs:
           go test -race -count=1 -v -run '^TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL$' ./internal/store/postgres | tee "${RUNNER_TEMP}/checkpoint-test.log"
           grep -Fq '=== RUN   TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL' "${RUNNER_TEMP}/checkpoint-test.log"
           grep -Fq -- '--- PASS: TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL ' "${RUNNER_TEMP}/checkpoint-test.log"
+
+      - name: Real Temporal cancellation after Coding checkpoint commit
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation$' ./internal/store/postgres | tee "${RUNNER_TEMP}/coding-cancel-test.log"
+          grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation ' "${RUNNER_TEMP}/coding-cancel-test.log"
+          grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation/recorded_request ' "${RUNNER_TEMP}/coding-cancel-test.log"
+          grep -Fq -- '--- PASS: TestCodingCheckpointSurvivesTemporalAdmissionProbeCancellation/unrelated_request ' "${RUNNER_TEMP}/coding-cancel-test.log"
+
+      - name: Real Worker recovery with durable v20 model receipt and local HTTP fixture
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/agent_runtime_test?sslmode=disable
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture$' ./internal/store/postgres | tee "${RUNNER_TEMP}/model-receipt-test.log"
+          grep -Fq -- '--- PASS: TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture/committed ' "${RUNNER_TEMP}/model-receipt-test.log"
+          grep -Fq -- '--- PASS: TestCodingWorkerPersistsModelReceiptWithLocalHTTPFixture/unknown ' "${RUNNER_TEMP}/model-receipt-test.log"
+          grep -Fq -- 'RUNTIME_MODEL_OBSERVATION_RECOVERY_PASS: RECORDED' "${RUNNER_TEMP}/model-receipt-test.log"
+          grep -Fq -- 'RUNTIME_MODEL_OBSERVATION_RECOVERY_PASS: UNKNOWN' "${RUNNER_TEMP}/model-receipt-test.log"
+
+      - name: Real Worker double SIGKILL with durable v22 tool observation (synthetic sources)
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/agent_runtime_test?sslmode=disable
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestCodingWorkerPersistsIssueObservationWithLocalHTTPFixture$' ./internal/store/postgres | tee "${RUNNER_TEMP}/issue-observation-test.log"
+          grep -Fq -- '--- PASS: TestCodingWorkerPersistsIssueObservationWithLocalHTTPFixture/committed ' "${RUNNER_TEMP}/issue-observation-test.log"
+          grep -Fq -- '--- PASS: TestCodingWorkerPersistsIssueObservationWithLocalHTTPFixture/unknown ' "${RUNNER_TEMP}/issue-observation-test.log"
+          grep -Eq 'RUNTIME_ISSUE_MCP_SIGKILL_RECOVERY_PASS: tool_execution_id=[0-9a-f-]+ state=RECORDED$' "${RUNNER_TEMP}/issue-observation-test.log"
+          grep -Eq 'RUNTIME_ISSUE_MCP_SIGKILL_RECOVERY_PASS: tool_execution_id=[0-9a-f-]+ state=UNKNOWN$' "${RUNNER_TEMP}/issue-observation-test.log"
+          grep -Fq 'RUNTIME_LOCAL_TOOL_CALL_COUNTS_PASS: mode=committed model=1 tool=1 authority=3' "${RUNNER_TEMP}/issue-observation-test.log"
+          grep -Fq 'RUNTIME_LOCAL_TOOL_CALL_COUNTS_PASS: mode=unknown model=1 tool=1 authority=3' "${RUNNER_TEMP}/issue-observation-test.log"
 
       - name: Real Temporal business continuation after a wake hint
         run: |

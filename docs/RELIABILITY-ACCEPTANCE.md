@@ -209,3 +209,78 @@ This snapshot is intentionally commit-scoped. Update it only when new evidence i
 - [ ] Restart Runtime/Worker and recover the same Session/Run binding.
 
 No production-readiness claim is allowed until the relevant P0 gates have S3 evidence. A green unit-test workflow alone is not a release gate for production reliability.
+
+### Optional fixed-input Worker model probe (non-production)
+
+Provision an isolated PostgreSQL database, Temporal CLI v1.10.0 and a local
+agentgateway v1.7.0 route to an actual llama.cpp model named `local-smollm2`
+(see ACP #181 for the local model setup). Use the normal `TEST_DATABASE_URL`
+and `RUNTIME_ISSUE_TEMPORAL_CLI` test settings, then run:
+
+```sh
+RUNTIME_TEMPORAL_INTEGRATION=1 RUNTIME_CODING_MODEL_TEST=1 \
+  RUNTIME_CODING_MODEL_URL=http://127.0.0.1:4000/v1/chat/completions \
+  go test -race -count=1 -v ./internal/store/postgres -run '^TestCodingWorkerRecordsFixedModelReceipt$'
+```
+
+The fixture waits for the verified Temporal start, runs a fixed synthetic
+prompt from the Worker, and retains only the response digest and output
+token count in an isolated test relation. It kills the original Worker
+after the commit but before its Temporal acknowledgment, and verifies a
+replacement Worker reads the same receipt without sending a second request.
+Readback must match the exact Run, execution, Attempt and Turn. The second
+subtest kills the Worker after the model responds, but before the receipt
+is stored. The replacement Worker returns non-retryable
+`MODEL_RECEIPT_UNKNOWN` without dispatching again or changing business
+status. This is a fixture-only stop, not a production reconciliation API. This test does not send Issue content,
+invoke tools, implement a durable model retry policy, or make the business
+Run terminal. Do not use this test configuration for production dispatch.
+
+
+### Disposable Coding business terminal acceptance (proposed, not implemented)
+
+The disposable admission probe has no production execution authority. At
+`cf72013fe10e3f9271a9f44583364b669d91c93f`, the cancellation test
+observes one Temporal cancellation request and one terminal event, but
+deliberately asserts that the business Run is still QUEUED. The recorded
+request UUID and matching execution history are correlation evidence, not
+proof that the recorded request caused that cancellation.
+
+The smallest next delivery is a Runtime-owned cancellation terminal
+transition for this pre-effect lane only. Do not expose a public mutation
+route, reuse the SRE decision-cancellation writer, or accept an arbitrary
+caller-supplied observation as write authority.
+
+| Boundary | Required contract |
+| --- | --- |
+| Cancellation authorization | A trusted Runtime command boundary must establish authorization for the exact tenant, RunIntent, Run, Workflow, execution and cancellation request before dispatch; recording a request is not itself authorization. |
+| Causal evidence | Independently verify a supported causal binding to the authorized cancellation, including the exact execution. A request UUID stored in PostgreSQL plus a canceled Temporal execution is insufficient. If the deployed Temporal API/history cannot establish the binding, leave the terminal write disabled. |
+| Ambiguous dispatch | A lost ACK, timeout or missing execution is uncertain. Reconcile the original operation; do not create another cancellation identity or interpret absence as cancellation. |
+| Durable transaction | Under a lock on the exact Run, revalidate the immutable admission, checkpoint, delivered start and request bindings, the authorized evidence, and the pre-effect condition. Persist the terminal status and immutable transition evidence in one transaction, with an idempotency identity for that transition. |
+| Replay and conflict | Repeating the identical committed transition returns the original receipt without changing its timestamp or producing another event. Different request/execution/evidence, incompatible state or a concurrent protected effect must fail closed. |
+| Authority separation | Runtime is the only business Run writer. ACP reads the committed status after current user authorization. Neither observation nor cancellation grants release, independent verification, resource-release or protected-action authority. |
+
+Acceptance requires a real Temporal Server and PostgreSQL using isolated
+disposable fixtures. Add the following negative and recovery cases before
+allowing the write path:
+
+1. Recorded request with RUNNING, absent, wrong or unrelated CANCELED
+   execution: reject without mutating Run, checkpoint, or outbox.
+2. Exact execution canceled by an unrelated actor: even matching history
+   shape must not authorize the recorded request's terminal transition.
+3. Authorized cancellation with independently verified causal evidence:
+   exactly one durable CANCELLED transition and immutable evidence record.
+4. Kill the terminal writer before commit: no partial status/evidence.
+   Kill it after commit but before acknowledgment: reopen the store and
+   read the original receipt; repeated reconciliation must not write twice.
+5. Concurrent same-request and conflicting-request attempts: one accepted
+   transition, deterministic exact replay, no alternative terminal state,
+   unchanged Run/Attempt/Turn identity and zero protected execution entries.
+6. Real ACP lifecycle read observes the committed terminal state on the
+   same Run after a Runtime restart; a read fixture seeded by SQL does not
+   satisfy this gate.
+
+These are pending requirements, not passed tests. Keep the current read
+adapter opt-in. No terminal write or production promotion is authorized
+by this proposal. Review the causal evidence and authority boundary before
+implementing a new transition or modifying the existing QUEUED assertions.

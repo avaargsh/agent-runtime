@@ -406,6 +406,140 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("record circuit breaker retention migration: %w", err)
 		}
 	}
+	var v17Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 17)",
+	).Scan(&v17Applied); err != nil {
+		return fmt.Errorf("read Coding checkpoint migration ledger: %w", err)
+	}
+	if !v17Applied {
+		script, err := migrationFiles.ReadFile("migrations/0017_runtime_coding_checkpoint.up.sql")
+		if err != nil {
+			return fmt.Errorf("read Coding checkpoint migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply Coding checkpoint migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (17)"); err != nil {
+			return fmt.Errorf("record Coding checkpoint migration: %w", err)
+		}
+	}
+	var v18Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 18)",
+	).Scan(&v18Applied); err != nil {
+		return fmt.Errorf("read Coding cancellation request migration ledger: %w", err)
+	}
+	if !v18Applied {
+		script, err := migrationFiles.ReadFile("migrations/0018_runtime_coding_cancel_request.up.sql")
+		if err != nil {
+			return fmt.Errorf("read Coding cancellation request migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply Coding cancellation request migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (18)"); err != nil {
+			return fmt.Errorf("record Coding cancellation request migration: %w", err)
+		}
+	}
+	var v19Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 19)",
+	).Scan(&v19Applied); err != nil {
+		return fmt.Errorf("read pre-bind Coding cancellation request migration ledger: %w", err)
+	}
+	if !v19Applied {
+		script, err := migrationFiles.ReadFile("migrations/0019_runtime_prebind_coding_cancel_request.up.sql")
+		if err != nil {
+			return fmt.Errorf("read pre-bind Coding cancellation request migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply pre-bind Coding cancellation request migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (19)"); err != nil {
+			return fmt.Errorf("record pre-bind Coding cancellation request migration: %w", err)
+		}
+	}
+	var v20Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 20)",
+	).Scan(&v20Applied); err != nil {
+		return fmt.Errorf("read Coding model receipt migration ledger: %w", err)
+	}
+	if !v20Applied {
+		script, err := migrationFiles.ReadFile("migrations/0020_runtime_coding_model_receipt.up.sql")
+		if err != nil {
+			return fmt.Errorf("read Coding model receipt migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply Coding model receipt migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (20)"); err != nil {
+			return fmt.Errorf("record Coding model receipt migration: %w", err)
+		}
+	}
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_model_receipts", "runtime_coding_model_receipt"); err != nil {
+		return err
+	}
+	var v21Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 21)",
+	).Scan(&v21Applied); err != nil {
+		return fmt.Errorf("read Coding model request migration ledger: %w", err)
+	}
+	if !v21Applied {
+		script, err := migrationFiles.ReadFile("migrations/0021_runtime_coding_model_request.up.sql")
+		if err != nil {
+			return fmt.Errorf("read Coding model request migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply Coding model request migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (21)"); err != nil {
+			return fmt.Errorf("record Coding model request migration: %w", err)
+		}
+	}
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_model_requests", "runtime_coding_model_request"); err != nil {
+		return err
+	}
+	var v22Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 22)",
+	).Scan(&v22Applied); err != nil {
+		return fmt.Errorf("read Coding Issue observation migration ledger: %w", err)
+	}
+	if !v22Applied {
+		script, err := migrationFiles.ReadFile("migrations/0022_runtime_coding_issue_observation.up.sql")
+		if err != nil {
+			return fmt.Errorf("read Coding Issue observation migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply Coding Issue observation migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (22)"); err != nil {
+			return fmt.Errorf("record Coding Issue observation migration: %w", err)
+		}
+	}
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_issue_requests", "runtime_coding_issue_request"); err != nil {
+		return err
+	}
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_issue_receipts", "runtime_coding_issue_receipt"); err != nil {
+		return err
+	}
+	// Applied Coding migrations do not prove the immutable fact triggers
+	// are still enabled and bound to the expected function. Re-attest on
+	// every startup, including already-migrated databases.
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_checkpoints", "runtime_coding_checkpoint"); err != nil {
+		return err
+	}
+	if err := verifyDecisionFactCatalog(ctx, tx, "runtime_coding_cancel_requests", "runtime_coding_cancel_request"); err != nil {
+		return err
+	}
+	// The immutable Coding tables also require their exact v17-v22 column,
+	// CHECK and key bindings, not only enabled mutation triggers.
+	if err := verifyCodingStructure(ctx, tx); err != nil {
+		return err
+	}
 	if err := verifyCircuitBreakerTransitionCatalog(ctx, tx); err != nil {
 		return err
 	}
