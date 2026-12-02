@@ -54,6 +54,8 @@ The Temporal Worker requires:
 - `DATABASE_URL`: the Runtime PostgreSQL database used for durable Run breaker state and security audit. Worker startup verifies connectivity and applies the versioned Runtime migrations.
 - `TEMPORAL_ADDRESS`: optional Temporal frontend address; defaults to `127.0.0.1:7233`.
 
+Commands that build and start `worker` and `starter`, and the output they produce without Temporal or PostgreSQL, are in [the Temporal spike note](docs/architecture/TEMPORAL-SPIKE.md).
+
 ### Optional general trace export
 
 The Worker defaults to **context propagation only**, with recording disabled.
@@ -93,8 +95,11 @@ retry, billing, Run authority or protected-action decisions.
 
 For local synthetic verification use the
 [Collector lab](docs/architecture/RUNTIME-COLLECTOR-LAB.md) and the
-[Telemetry developer quickstart](https://github.com/avaargsh/llm-telemetry-pipeline#general-trace-query-quickstart-local-demonstration),
-`make trace-query-demo`. These disposable labs do not enable recording on a
+[Telemetry developer quickstart](https://github.com/avaargsh/llm-telemetry-pipeline#general-trace-query-quickstart-local-demonstration).
+`make trace-query-demo` belongs to that telemetry checkout. This repository
+has no such target: `make trace-query-demo` here exits 2 and prints
+`make: *** No rule to make target 'trace-query-demo'.  Stop.`
+These disposable labs do not enable recording on a
 deployed Worker and their fixture credentials/images are not production
 recommendations.
 
