@@ -86,7 +86,7 @@ func testDisposableModelReceipt(t *testing.T, legacy bool) {
 	if legacy {
 		// Recreate a v20 schema and seed an existing observation using the
 		// old storage contract. Upgrade must not invent a v21 reservation.
-		if _, err := pool.Exec(ctx, "DROP TABLE runtime_coding_model_requests; DELETE FROM runtime_schema_migrations WHERE version=21"); err != nil {
+		if _, err := pool.Exec(ctx, "DROP TABLE runtime_coding_issue_receipts; DROP TABLE runtime_coding_issue_requests; DROP TABLE runtime_coding_model_requests; DELETE FROM runtime_schema_migrations WHERE version IN (21,22)"); err != nil {
 			t.Fatal(err)
 		}
 		first.OutputSHA256, first.OutputTokens = digest, 19

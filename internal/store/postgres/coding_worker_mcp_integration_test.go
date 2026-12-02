@@ -40,6 +40,7 @@ var issueMCPEnv = []string{
 type issueMCPFixture struct {
 	endpoint, python, script, authority string
 	client                              *http.Client
+	crashMarker                         string
 }
 
 func exactFixtureRoute(raw, scheme, path string) bool {
@@ -61,7 +62,10 @@ func loadIssueMCPFixture() (*issueMCPFixture, error) {
 	if !any {
 		return nil, nil
 	}
-	f := &issueMCPFixture{endpoint: endpoint, python: os.Getenv(issueMCPEnv[1]), script: os.Getenv(issueMCPEnv[2]), authority: os.Getenv(issueMCPEnv[3])}
+	f := &issueMCPFixture{endpoint: endpoint, python: os.Getenv(issueMCPEnv[1]), script: os.Getenv(issueMCPEnv[2]), authority: os.Getenv(issueMCPEnv[3]), crashMarker: os.Getenv("RUNTIME_ISSUE_MCP_CRASH_MARKER")}
+	if f.crashMarker != "" && (!filepath.IsAbs(f.crashMarker) || os.Getenv("RUNTIME_MODEL_WORKER_CHILD") != "1") {
+		return nil, errors.New("invalid MCP crash marker")
+	}
 	if !exactFixtureRoute(f.endpoint, "http", "/mcp") || !exactFixtureRoute(f.authority, "https", "") {
 		return nil, errors.New("MCP fixture requires exact loopback routes")
 	}
@@ -144,10 +148,11 @@ func (f *issueMCPFixture) current(ctx context.Context, input startdispatch.Probe
 }
 
 type issueToolReceipt struct {
-	RunID       string
-	AttemptID   string
-	TurnID      string
-	IssueDigest string
+	RunID           string
+	AttemptID       string
+	TurnID          string
+	IssueDigest     string
+	ToolExecutionID string
 }
 
 type issueToolWorkflowResult struct {
@@ -155,9 +160,9 @@ type issueToolWorkflowResult struct {
 	Tool *issueToolReceipt
 }
 
-// A separate, explicitly non-retrying activity runs only after the model
-// activity has successfully returned the original persisted checkpoint. A
-// lost tool result is unconfirmed; this fixture never automatically repeats it.
+// Temporal may retry Activity ACK loss after the model checkpoint, but
+// the durable tool reservation fences provider calls. A missing receipt
+// after reservation is UNKNOWN and terminates the test workflow without reissue.
 func issueModelAndToolProbe(ctx workflow.Context, input startdispatch.ProbeInput) (issueToolWorkflowResult, error) {
 	bound, err := startdispatch.AdmissionProbe(ctx, input)
 	result := issueToolWorkflowResult{ProbeResult: bound}
@@ -165,7 +170,7 @@ func issueModelAndToolProbe(ctx workflow.Context, input startdispatch.ProbeInput
 		return result, err
 	}
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 15 * time.Second,
-		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 3}})
 	var tool issueToolReceipt
 	if err := workflow.ExecuteActivity(ctx, "ReadDisposableIssueSnapshot", input, bound).Get(ctx, &tool); err != nil {
 		return result, err
@@ -209,6 +214,19 @@ func (f *issueMCPFixture) observe(ctx context.Context, pool *pgxpool.Pool, store
 	if !f.current(ctx, input, identity, principal) {
 		return fail("MCP_AUTHORITY_DENIED")
 	}
+	reservation, fresh, err := store.ReserveDisposableIssueObservation(ctx, cp)
+	if err != nil || reservation.IssueDigest != issue.IssueSnapshotDigest {
+		return fail("MCP_RESERVATION")
+	}
+	if !fresh {
+		if reservation.State != postgres.IssueObservationRecorded {
+			return fail("MCP_RECEIPT_UNKNOWN")
+		}
+		// Current authority was independently re-read before returning the
+		// old receipt. It is not reused as an authority grant.
+		return issueToolReceipt{RunID: bound.RunID, AttemptID: bound.AttemptID, TurnID: bound.TurnID,
+			IssueDigest: reservation.IssueDigest, ToolExecutionID: reservation.ToolExecutionID}, nil
+	}
 	// MCP transport gets only fixed public source selectors, not credentials,
 	// tenant claims, owner DSN, model output or shell instructions.
 	command := exec.CommandContext(ctx, f.python, f.script, "--url", f.endpoint, "--issue-url", issue.IssueURL, "--digest", issue.IssueSnapshotDigest)
@@ -231,7 +249,20 @@ func (f *issueMCPFixture) observe(ctx context.Context, pool *pgxpool.Pool, store
 	if _, err = store.ReadDisposableModelReceipt(ctx, cp); err != nil {
 		return fail("MCP_MODEL_RECEIPT")
 	}
-	return issueToolReceipt{RunID: bound.RunID, AttemptID: bound.AttemptID, TurnID: bound.TurnID, IssueDigest: got.Digest}, nil
+	recorded, err := store.RecordDisposableIssueReceipt(ctx, cp, reservation.ToolExecutionID, got.Digest)
+	if err != nil || recorded.State != postgres.IssueObservationRecorded {
+		return fail("MCP_RECEIPT_UNKNOWN")
+	}
+	if f.crashMarker != "" {
+		// Pause strictly after PostgreSQL commit and before Activity ACK.
+		if err := os.WriteFile(f.crashMarker, []byte("ready"), 0600); err != nil {
+			return fail("MCP_CRASH_POINT")
+		}
+		<-ctx.Done()
+		return issueToolReceipt{}, ctx.Err()
+	}
+	return issueToolReceipt{RunID: bound.RunID, AttemptID: bound.AttemptID, TurnID: bound.TurnID,
+		IssueDigest: recorded.IssueDigest, ToolExecutionID: recorded.ToolExecutionID}, nil
 }
 
 func TestIssueMCPProbeDoesNotRetryUnconfirmedRead(t *testing.T) {
@@ -255,8 +286,9 @@ func TestIssueMCPProbeDoesNotRetryUnconfirmedRead(t *testing.T) {
 			}, activity.RegisterOptions{Name: "BindAdmissionProbe"})
 			env.RegisterActivityWithOptions(func(context.Context, startdispatch.ProbeInput, startdispatch.ProbeResult) (issueToolReceipt, error) {
 				toolCalls++
-				// A retryable error still must not repeat the read.
-				return issueToolReceipt{}, errors.New("unconfirmed result")
+				// The actual activity classifies a prior reservation without
+				// receipt as non-retryable, even though ACK loss is retried.
+				return issueToolReceipt{}, temporal.NewNonRetryableApplicationError("unconfirmed result", "MCP_RECEIPT_UNKNOWN", nil)
 			}, activity.RegisterOptions{Name: "ReadDisposableIssueSnapshot"})
 			env.ExecuteWorkflow(issueModelAndToolProbe, input)
 			wantTools := 1

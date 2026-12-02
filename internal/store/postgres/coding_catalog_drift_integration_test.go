@@ -13,6 +13,10 @@ func TestCodingMigrationRejectsDisabledImmutableTriggers(t *testing.T) {
 	cases := []struct {
 		name, ddl string
 	}{
+		{name: "Issue reservation update and delete", ddl: "ALTER TABLE runtime_coding_issue_requests DISABLE TRIGGER runtime_coding_issue_request_no_mutation"},
+		{name: "Issue reservation truncate", ddl: "ALTER TABLE runtime_coding_issue_requests DISABLE TRIGGER runtime_coding_issue_request_no_truncate"},
+		{name: "Issue receipt update and delete", ddl: "ALTER TABLE runtime_coding_issue_receipts DISABLE TRIGGER runtime_coding_issue_receipt_no_mutation"},
+		{name: "Issue receipt truncate", ddl: "ALTER TABLE runtime_coding_issue_receipts DISABLE TRIGGER runtime_coding_issue_receipt_no_truncate"},
 		{
 			name: "model request update and delete",
 			ddl:  "ALTER TABLE runtime_coding_model_requests DISABLE TRIGGER runtime_coding_model_request_no_mutation",
@@ -69,6 +73,8 @@ func TestCodingMigrationRejectsStructuralDrift(t *testing.T) {
 		name string
 		ddl  []string
 	}{
+		{name: "Issue receipt missing binding FK", ddl: []string{"ALTER TABLE runtime_coding_issue_receipts DROP CONSTRAINT runtime_coding_issue_receipts_run_id_issue_digest_fkey"}},
+		{name: "Issue reservation missing execution ID uniqueness", ddl: []string{"ALTER TABLE runtime_coding_issue_requests DROP CONSTRAINT runtime_coding_issue_requests_tool_execution_id_key"}},
 		{
 			name: "model request weakened profile CHECK",
 			ddl: []string{

@@ -301,6 +301,50 @@ waitForCommit:
 	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("expected actual SIGKILL: %v", killed)
 	}
+	var committedTool postgres.IssueObservation
+	if tool != nil {
+		// The first process died after the model commit. A second OS process
+		// reuses that model receipt, commits the tool receipt, then dies before
+		// its Activity ACK. The final Worker must reuse both receipts.
+		toolMarker := filepath.Join(t.TempDir(), "tool-crash-point")
+		toolChild := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCodingModelWorkerChild$")
+		toolChild.Env = append(append([]string{}, child.Env...), "RUNTIME_ISSUE_MCP_CRASH_MARKER="+toolMarker)
+		toolChild.Stdout, toolChild.Stderr = os.Stdout, os.Stderr
+		if err := toolChild.Start(); err != nil {
+			t.Fatal(err)
+		}
+		toolDone := make(chan error, 1)
+		go func() { toolDone <- toolChild.Wait() }()
+		defer toolChild.Process.Kill()
+	waitForToolCommit:
+		for {
+			select {
+			case err := <-toolDone:
+				t.Fatalf("second Worker exited before tool receipt commit: %v", err)
+			case <-ctx.Done():
+				t.Fatal("second Worker did not reach tool crash point")
+			case <-tick.C:
+				if _, err := os.Stat(toolMarker); err == nil {
+					break waitForToolCommit
+				}
+			}
+		}
+		committedTool, err = postgres.New(pool).InspectDisposableIssueObservation(ctx, cp)
+		if err != nil || committedTool.State != postgres.IssueObservationRecorded || committedTool.ToolExecutionID == "" || committedTool.RecordedAt.IsZero() {
+			t.Fatalf("tool marker preceded committed receipt: %+v (%v)", committedTool, err)
+		}
+		if err := toolChild.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		var toolKilled *exec.ExitError
+		if err := <-toolDone; !errors.As(err, &toolKilled) {
+			t.Fatalf("expected killed tool Worker, got %v", err)
+		}
+		status, ok := toolKilled.Sys().(syscall.WaitStatus)
+		if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+			t.Fatalf("expected actual tool SIGKILL: %v", toolKilled)
+		}
+	}
 	w := newCodingModelWorker(c, pool, postgres.New(pool), bound, endpoint, "", false, tool)
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
@@ -370,10 +414,17 @@ waitForCommit:
 			t.Fatal("MCP source readback unavailable")
 		}
 		issue, _, err := run.DecodeDisposableIssueInput(raw)
-		if err != nil || observation.Tool == nil || *observation.Tool != (issueToolReceipt{RunID: completed.RunID, AttemptID: completed.AttemptID, TurnID: completed.TurnID, IssueDigest: issue.IssueSnapshotDigest}) {
-			t.Fatal("MCP workflow receipt does not bind the recovered model checkpoint")
+		persisted, readErr := observer.InspectDisposableIssueObservation(ctx, cp)
+		if err != nil || readErr != nil || persisted != committedTool || observation.Tool == nil ||
+			*observation.Tool != (issueToolReceipt{RunID: completed.RunID, AttemptID: completed.AttemptID, TurnID: completed.TurnID, IssueDigest: issue.IssueSnapshotDigest, ToolExecutionID: persisted.ToolExecutionID}) {
+			t.Fatal("MCP Workflow result did not reuse the durable receipt after tool Worker SIGKILL")
 		}
-		t.Logf("RUNTIME_ISSUE_MCP_RECEIPT_PASS: run_id=%s attempt_id=%s turn_id=%s issue_digest=%s", completed.RunID, completed.AttemptID, completed.TurnID, issue.IssueSnapshotDigest)
+		var toolRequests, toolReceipts int
+		if err := pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runtime_coding_issue_requests), (SELECT count(*) FROM runtime_coding_issue_receipts)").Scan(&toolRequests, &toolReceipts); err != nil || toolRequests != 1 || toolReceipts != 1 {
+			t.Fatalf("tool recovery duplicated durable facts: %d/%d (%v)", toolRequests, toolReceipts, err)
+		}
+		t.Logf("RUNTIME_ISSUE_MCP_RECEIPT_PASS: run_id=%s attempt_id=%s turn_id=%s issue_digest=%s tool_execution_id=%s", completed.RunID, completed.AttemptID, completed.TurnID, issue.IssueSnapshotDigest, persisted.ToolExecutionID)
+		t.Logf("RUNTIME_ISSUE_MCP_SIGKILL_RECOVERY_PASS: tool_execution_id=%s state=RECORDED", persisted.ToolExecutionID)
 	} else if observation.Tool != nil {
 		t.Fatal("MCP observation unexpectedly enabled")
 	}

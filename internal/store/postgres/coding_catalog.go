@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// verifyCodingStructure attests the v17-v21 immutable Coding facts after
+// verifyCodingStructure attests the v17-v22 immutable Coding facts after
 // migration, even when their migration ledger entries already exist. It
 // detects accidental/unauthorized DDL drift; a privileged DDL owner still
 // remains outside this runtime's trust boundary.
@@ -106,6 +106,40 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 			keys: []key{
 				{"runtime_coding_model_requests_pkey", "p", "run_id", "", ""},
 				{"runtime_coding_model_requests_run_id_fkey", "f", "run_id", "runtime_coding_checkpoints", "run_id"},
+			},
+		},
+		{
+			table: "runtime_coding_issue_requests",
+			columns: []column{
+				{"run_id", "uuid", ""},
+				{"tool_execution_id", "uuid", ""},
+				{"issue_digest", "text", ""},
+				{"reserved_at", "timestamp with time zone", "clock_timestamp()"},
+			},
+			checks: []check{
+				{"runtime_coding_issue_requests_tool_execution_id_check", []string{"tool_execution_id<>'00000000-0000-0000-0000-000000000000'"}},
+				{"runtime_coding_issue_requests_issue_digest_check", []string{"issue_digest~'^sha256:[0-9a-f]{64}$'"}},
+			},
+			keys: []key{
+				{"runtime_coding_issue_requests_pkey", "p", "run_id", "", ""},
+				{"runtime_coding_issue_requests_tool_execution_id_key", "u", "tool_execution_id", "", ""},
+				{"runtime_coding_issue_requests_run_id_issue_digest_key", "u", "run_id,issue_digest", "", ""},
+				{"runtime_coding_issue_requests_run_id_fkey", "f", "run_id", "runtime_coding_model_receipts", "run_id"},
+			},
+		},
+		{
+			table: "runtime_coding_issue_receipts",
+			columns: []column{
+				{"run_id", "uuid", ""},
+				{"issue_digest", "text", ""},
+				{"recorded_at", "timestamp with time zone", "clock_timestamp()"},
+			},
+			checks: []check{
+				{"runtime_coding_issue_receipts_issue_digest_check", []string{"issue_digest~'^sha256:[0-9a-f]{64}$'"}},
+			},
+			keys: []key{
+				{"runtime_coding_issue_receipts_pkey", "p", "run_id", "", ""},
+				{"runtime_coding_issue_receipts_run_id_issue_digest_fkey", "f", "run_id,issue_digest", "runtime_coding_issue_requests", "run_id,issue_digest"},
 			},
 		},
 	}
