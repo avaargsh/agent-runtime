@@ -197,6 +197,10 @@ func runExistingModelWorkerRecovery(t *testing.T, ctx context.Context, pool *pgx
 	if err != nil || !bound.Delivered || bound.RunID != receipt.RunID || bound.ExecutionID == "" {
 		t.Fatalf("start was not verified: %+v (%v)", bound, err)
 	}
+	tool, err := loadIssueMCPFixture()
+	if err != nil || (tool != nil && (!external || beforeReceipt)) {
+		t.Fatal("invalid opt-in Issue MCP fixture")
+	}
 	marker := filepath.Join(t.TempDir(), "worker-crash-point")
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCodingModelWorkerChild$")
 	child.Env = []string{
@@ -214,6 +218,11 @@ func runExistingModelWorkerRecovery(t *testing.T, ctx context.Context, pool *pgx
 	if external {
 		child.Env = append(child.Env, "RUNTIME_MODEL_EXTERNAL_CHILD=1",
 			"RUNTIME_ISSUE_DATABASE_URL="+os.Getenv("RUNTIME_ISSUE_DATABASE_URL"))
+	}
+	if tool != nil {
+		for _, key := range issueMCPEnv {
+			child.Env = append(child.Env, key+"="+os.Getenv(key))
+		}
 	}
 	child.Stdout, child.Stderr = os.Stdout, os.Stderr
 	if err := child.Start(); err != nil {
@@ -292,13 +301,14 @@ waitForCommit:
 	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("expected actual SIGKILL: %v", killed)
 	}
-	w := newCodingModelWorker(c, postgres.New(pool), bound, endpoint, "", false)
+	w := newCodingModelWorker(c, pool, postgres.New(pool), bound, endpoint, "", false, tool)
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer w.Stop()
-	var completed startdispatch.ProbeResult
-	runErr := c.GetWorkflow(ctx, receipt.WorkflowID, bound.ExecutionID).Get(ctx, &completed)
+	var observation issueToolWorkflowResult
+	runErr := c.GetWorkflow(ctx, receipt.WorkflowID, bound.ExecutionID).Get(ctx, &observation)
+	completed := observation.ProbeResult
 	// A new Store instance observes the same evidence after the real
 	// replacement Worker finishes. These reads do not change the Run.
 	observer := postgres.New(pool)
@@ -354,11 +364,32 @@ waitForCommit:
 	}
 	t.Logf("Replacement Worker reused one durable v20 model receipt (%d generated tokens); business Run remains QUEUED.", tokens)
 	t.Logf("RUNTIME_MODEL_RECEIPT_BOUND: run_id=%s output_sha256=%s", receipt.RunID, hash)
+	if tool != nil {
+		var raw []byte
+		if err := pool.QueryRow(ctx, "SELECT input FROM runs WHERE run_id=$1::uuid", receipt.RunID).Scan(&raw); err != nil {
+			t.Fatal("MCP source readback unavailable")
+		}
+		issue, _, err := run.DecodeDisposableIssueInput(raw)
+		if err != nil || observation.Tool == nil || *observation.Tool != (issueToolReceipt{RunID: completed.RunID, AttemptID: completed.AttemptID, TurnID: completed.TurnID, IssueDigest: issue.IssueSnapshotDigest}) {
+			t.Fatal("MCP workflow receipt does not bind the recovered model checkpoint")
+		}
+		t.Logf("RUNTIME_ISSUE_MCP_RECEIPT_PASS: run_id=%s attempt_id=%s turn_id=%s issue_digest=%s", completed.RunID, completed.AttemptID, completed.TurnID, issue.IssueSnapshotDigest)
+	} else if observation.Tool != nil {
+		t.Fatal("MCP observation unexpectedly enabled")
+	}
+
 }
 
-func newCodingModelWorker(c client.Client, store *postgres.Store, bound startdispatch.Result, endpoint, marker string, beforeReceipt bool) worker.Worker {
+func newCodingModelWorker(c client.Client, pool *pgxpool.Pool, store *postgres.Store, bound startdispatch.Result, endpoint, marker string, beforeReceipt bool, tool *issueMCPFixture) worker.Worker {
 	w := worker.New(c, startdispatch.DevelopmentQueue, worker.Options{})
-	w.RegisterWorkflowWithOptions(startdispatch.AdmissionProbe, workflow.RegisterOptions{Name: startdispatch.DevelopmentWorkflow})
+	if tool == nil {
+		w.RegisterWorkflowWithOptions(startdispatch.AdmissionProbe, workflow.RegisterOptions{Name: startdispatch.DevelopmentWorkflow})
+	} else {
+		w.RegisterWorkflowWithOptions(issueModelAndToolProbe, workflow.RegisterOptions{Name: startdispatch.DevelopmentWorkflow})
+		w.RegisterActivityWithOptions(func(ctx context.Context, input startdispatch.ProbeInput, bound startdispatch.ProbeResult) (issueToolReceipt, error) {
+			return tool.observe(ctx, pool, store, input, bound)
+		}, activity.RegisterOptions{Name: "ReadDisposableIssueSnapshot"})
+	}
 	w.RegisterActivityWithOptions(func(ctx context.Context, input startdispatch.ProbeInput) (startdispatch.ProbeResult, error) {
 		info := activity.GetInfo(ctx)
 		if info.WorkflowType == nil || info.WorkflowType.Name != startdispatch.DevelopmentWorkflow ||
@@ -462,7 +493,11 @@ func TestCodingModelWorkerChild(t *testing.T) {
 	}
 	defer c.Close()
 	bound := startdispatch.Result{Delivered: true, RunID: os.Getenv("RUNTIME_MODEL_RUN_ID"), ExecutionID: os.Getenv("RUNTIME_MODEL_EXECUTION_ID")}
-	w := newCodingModelWorker(c, postgres.New(pool), bound, os.Getenv("RUNTIME_MODEL_ENDPOINT"), marker, os.Getenv("RUNTIME_MODEL_BEFORE_RECEIPT") == "true")
+	tool, err := loadIssueMCPFixture()
+	if err != nil || (tool != nil && os.Getenv("RUNTIME_MODEL_EXTERNAL_CHILD") != "1") {
+		t.Fatal("invalid MCP Worker fixture")
+	}
+	w := newCodingModelWorker(c, pool, postgres.New(pool), bound, os.Getenv("RUNTIME_MODEL_ENDPOINT"), marker, os.Getenv("RUNTIME_MODEL_BEFORE_RECEIPT") == "true", tool)
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
