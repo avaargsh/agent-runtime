@@ -15,6 +15,8 @@ import (
 // entries remain undelivered for explicit reconciliation, never marked FAILED.
 const maxRuntimeStartAttempts = 5
 
+const financeStartEventType = "RUN_START_REQUESTED_FINANCE_V1"
+
 var (
 	ErrInvalidRuntimeStartLease = errors.New("invalid Runtime start Outbox lease")
 	ErrRuntimeStartLeaseLost    = errors.New("Runtime start Outbox lease expired or fenced")
@@ -39,6 +41,16 @@ type RuntimeStartLease struct {
 // It does not execute or authorize a Run. Starting Temporal still requires
 // the separately ratified principal/policy snapshot.
 func (s *Store) ClaimRuntimeStart(ctx context.Context, owner string, ttl time.Duration) (RuntimeStartLease, bool, error) {
+	return s.claimRuntimeStart(ctx, owner, ttl, runStartEventType)
+}
+
+// ClaimFinanceRuntimeStart leases only finance-profile events. Claiming
+// is admission bookkeeping, not permission to execute a business query.
+func (s *Store) ClaimFinanceRuntimeStart(ctx context.Context, owner string, ttl time.Duration) (RuntimeStartLease, bool, error) {
+	return s.claimRuntimeStart(ctx, owner, ttl, financeStartEventType)
+}
+
+func (s *Store) claimRuntimeStart(ctx context.Context, owner string, ttl time.Duration, eventType string) (RuntimeStartLease, bool, error) {
 	if s == nil || s.pool == nil {
 		return RuntimeStartLease{}, false, errors.New("Runtime PostgreSQL store unavailable")
 	}
@@ -57,7 +69,9 @@ func (s *Store) ClaimRuntimeStart(ctx context.Context, owner string, ttl time.Du
 			JOIN %s AS r ON r.run_id = o.aggregate_id AND r.tenant_id = o.tenant_id
 			JOIN %s AS p
 			  ON p.run_id = r.run_id AND p.tenant_id = r.tenant_id
-			WHERE o.event_type = 'RUN_START_REQUESTED'
+			WHERE o.event_type = $4
+			  AND ((r.input->>'schema') IS NOT DISTINCT FROM 'data-agent.finance-query.v1')
+			       = ($4 = 'RUN_START_REQUESTED_FINANCE_V1')
 			  AND r.status IN ('QUEUED','RUNNING')
 			  AND r.run_intent_id IS NOT NULL
 			  AND r.source_request_digest IS NOT NULL
@@ -85,7 +99,7 @@ func (s *Store) ClaimRuntimeStart(ctx context.Context, owner string, ttl time.Du
 			r.source_request_digest, r.run_id::text, r.workflow_id,
 			o.lease_owner, o.attempts
 	`, outboxTable, runTable, principalTable, outboxTable, runTable)
-	err = s.pool.QueryRow(ctx, query, owner, ttl.Microseconds(), maxRuntimeStartAttempts).Scan(
+	err = s.pool.QueryRow(ctx, query, owner, ttl.Microseconds(), maxRuntimeStartAttempts, eventType).Scan(
 		&lease.OutboxID, &lease.TenantID, &lease.RunIntentID,
 		&lease.RequestDigest, &lease.RunID, &lease.WorkflowID,
 		&lease.Owner, &lease.Attempt,
@@ -105,6 +119,15 @@ func (s *Store) ClaimRuntimeStart(ctx context.Context, owner string, ttl time.Du
 // AcknowledgeRuntimeStart is permitted only after authoritative Temporal
 // acceptance/identity reconciliation. An expired worker cannot ACK.
 func (s *Store) AcknowledgeRuntimeStart(ctx context.Context, lease RuntimeStartLease) error {
+	return s.acknowledgeRuntimeStart(ctx, lease, runStartEventType)
+}
+
+// AcknowledgeFinanceRuntimeStart cannot acknowledge a legacy/SRE claim.
+func (s *Store) AcknowledgeFinanceRuntimeStart(ctx context.Context, lease RuntimeStartLease) error {
+	return s.acknowledgeRuntimeStart(ctx, lease, financeStartEventType)
+}
+
+func (s *Store) acknowledgeRuntimeStart(ctx context.Context, lease RuntimeStartLease, eventType string) error {
 	if s == nil || s.pool == nil {
 		return errors.New("Runtime PostgreSQL store unavailable")
 	}
@@ -120,10 +143,10 @@ func (s *Store) AcknowledgeRuntimeStart(ctx context.Context, lease RuntimeStartL
 		SET delivered_at = clock_timestamp(), lease_owner = NULL,
 			lease_expires_at = NULL, last_error = NULL
 		WHERE outbox_id = $1::uuid AND tenant_id = $2
-		  AND aggregate_id = $3::uuid AND event_type = 'RUN_START_REQUESTED'
+		  AND aggregate_id = $3::uuid AND event_type = $6
 		  AND delivered_at IS NULL AND attempts = $4
 		  AND lease_owner = $5 AND lease_expires_at > clock_timestamp()
-	`, outboxTable), lease.OutboxID, lease.TenantID, lease.RunID, lease.Attempt, lease.Owner)
+	`, outboxTable), lease.OutboxID, lease.TenantID, lease.RunID, lease.Attempt, lease.Owner, eventType)
 	if err != nil {
 		return fmt.Errorf("acknowledge Runtime start Outbox: %w", err)
 	}
@@ -136,6 +159,16 @@ func (s *Store) AcknowledgeRuntimeStart(ctx context.Context, lease RuntimeStartL
 // ReleaseRuntimeStart retains the UNKNOWN outcome. Another worker may
 // reconcile Temporal and retry only using the same canonical Workflow ID.
 func (s *Store) ReleaseRuntimeStart(ctx context.Context, lease RuntimeStartLease, retryDelay time.Duration) error {
+	return s.releaseRuntimeStart(ctx, lease, retryDelay, runStartEventType)
+}
+
+// ReleaseFinanceRuntimeStart retains an uncertain finance start on its
+// own queue without making it visible to the legacy/SRE consumer.
+func (s *Store) ReleaseFinanceRuntimeStart(ctx context.Context, lease RuntimeStartLease, retryDelay time.Duration) error {
+	return s.releaseRuntimeStart(ctx, lease, retryDelay, financeStartEventType)
+}
+
+func (s *Store) releaseRuntimeStart(ctx context.Context, lease RuntimeStartLease, retryDelay time.Duration, eventType string) error {
 	if s == nil || s.pool == nil {
 		return errors.New("Runtime PostgreSQL store unavailable")
 	}
@@ -152,10 +185,10 @@ func (s *Store) ReleaseRuntimeStart(ctx context.Context, lease RuntimeStartLease
 			lease_owner = NULL, lease_expires_at = NULL,
 			last_error = 'TEMPORAL_ACK_UNCERTAIN'
 		WHERE outbox_id = $1::uuid AND tenant_id = $2
-		  AND aggregate_id = $3::uuid AND event_type = 'RUN_START_REQUESTED'
+		  AND aggregate_id = $3::uuid AND event_type = $7
 		  AND delivered_at IS NULL AND attempts = $4
 		  AND lease_owner = $5 AND lease_expires_at > clock_timestamp()
-	`, outboxTable), lease.OutboxID, lease.TenantID, lease.RunID, lease.Attempt, lease.Owner, retryDelay.Microseconds())
+	`, outboxTable), lease.OutboxID, lease.TenantID, lease.RunID, lease.Attempt, lease.Owner, retryDelay.Microseconds(), eventType)
 	if err != nil {
 		return fmt.Errorf("release Runtime start Outbox: %w", err)
 	}
