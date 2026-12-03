@@ -18,6 +18,9 @@ on:
       - "internal/store/postgres/migrations/0011_runtime_decision_checkpoint.up.sql"
       - "internal/run/decision_checkpoint.go"
       - "internal/activities/decision_preparation.go"
+      - "internal/activities/metadata_preparation.go"
+      - "internal/store/postgres/metadata_checkpoint*"
+      - "internal/run/metadata_decision_input.go"
       - "internal/workflows/accepted_decision.go"
       - "internal/store/postgres/migrations/0006_runtime_start_outbox_leases.up.sql"
       - ".github/workflows/runtime-temporal-id-e2e.yml"
@@ -66,6 +69,22 @@ jobs:
           go test -race -count=1 -v -run '^TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL$' ./internal/store/postgres | tee "${RUNNER_TEMP}/checkpoint-test.log"
           grep -Fq '=== RUN   TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL' "${RUNNER_TEMP}/checkpoint-test.log"
           grep -Fq -- '--- PASS: TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL ' "${RUNNER_TEMP}/checkpoint-test.log"
+
+      - name: Real Metadata preparation Activity context and durable checkpoint
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestMetadataPreparationActivityRealTemporal
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestBusinessWorkflowConsumesFencedDecision$' ./internal/store/postgres | tee "${RUNNER_TEMP}/continuation-test.log"
+          grep -Fq -- '--- PASS: TestBusinessWorkflowConsumesFencedDecision ' "${RUNNER_TEMP}/continuation-test.log"
+
+# Uses pinned Temporal CLI v1.10.0 with a file-backed SQLite dev server.
+# Local continuation test uses synthetic receipt digests; the pinned ACP
+# gate verifies actual Decision mTLS, source revocation and worker recovery.
+# No protected side effects or production workflow promotion.
+ ./internal/store/postgres | tee "${RUNNER_TEMP}/metadata-preparation-test.log"
+          grep -Fq -- '--- PASS: TestMetadataPreparationActivityRealTemporal ' "${RUNNER_TEMP}/metadata-preparation-test.log"
 
       - name: Real Temporal business continuation after a wake hint
         run: |
