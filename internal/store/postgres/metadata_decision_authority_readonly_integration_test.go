@@ -91,6 +91,15 @@ func TestMetadataAuthorityRequiresRoleBoundReadOnlyTransaction(t *testing.T) {
 		}
 	}
 	assertValid()
+	var probe func(string)
+	if directory := os.Getenv("RUNTIME_METADATA_DECISION_EXTERNAL_DIR"); directory != "" {
+		expected, err := store.GetMetadataDecisionAuthority(ctx, ref.TenantID, ref.RunID, cp.TurnID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe = metadataExternalDecisionProbe(t, directory, reader, expected)
+		probe("current")
+	}
 	exec("GRANT UPDATE (status) ON " + tables[0] + " TO " + roleIdent)
 	assertUnavailable(reader) // Column privilege, not only table grants.
 	exec("REVOKE UPDATE (status) ON " + tables[0] + " FROM " + roleIdent)
@@ -101,4 +110,13 @@ func TestMetadataAuthorityRequiresRoleBoundReadOnlyTransaction(t *testing.T) {
 	assertValid()
 	exec("REVOKE SELECT ON TABLE " + checkpoints + " FROM " + roleIdent)
 	assertUnavailable(reader)
+	if probe != nil {
+		probe("role-revoked")
+		exec("GRANT SELECT ON TABLE " + checkpoints + " TO " + roleIdent)
+		assertValid()
+		if err := store.CancelPreparedDecision(ctx, ref, cp.ExecutionID); err != nil {
+			t.Fatal(err)
+		}
+		probe("cancelled")
+	}
 }
