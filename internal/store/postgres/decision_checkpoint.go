@@ -35,7 +35,7 @@ func (s *Store) checkpointRelations() (checkpointRelations, error) {
 // Read the accepted business input using the pinned schema, current active
 // lifecycle and closed Run breaker. The transaction variant takes row locks
 // so cancellation and breaker updates cannot interleave with the commit.
-func readDecisionPreparation(ctx context.Context, q checkpointQueryer, rel checkpointRelations, ref run.AcceptedDecisionRef, lock bool) (run.DecisionCheckpoint, error) {
+func readDecisionPreparation(ctx context.Context, q checkpointQueryer, rel checkpointRelations, ref run.AcceptedDecisionRef, lock bool, digestInput func([]byte) (string, error)) (run.DecisionCheckpoint, error) {
 	var raw []byte
 	var p run.PrincipalSnapshot
 	query := fmt.Sprintf(`
@@ -62,7 +62,7 @@ func readDecisionPreparation(ctx context.Context, q checkpointQueryer, rel check
 	if p.Validate() != nil {
 		return run.DecisionCheckpoint{}, run.ErrDecisionPreparationDenied
 	}
-	digest, err := run.DigestSREDecisionInput(raw)
+	digest, err := digestInput(raw)
 	if err != nil {
 		return run.DecisionCheckpoint{}, err
 	}
@@ -74,6 +74,20 @@ func readDecisionPreparation(ctx context.Context, q checkpointQueryer, rel check
 // derive executionID from authenticated Temporal Activity metadata. It does
 // not authorize Decision Core calls, publish capabilities or issue permits.
 func (s *Store) PrepareAcceptedDecision(ctx context.Context, ref run.AcceptedDecisionRef, executionID string) (run.DecisionCheckpoint, error) {
+	return s.prepareAcceptedDecision(ctx, ref, executionID, run.DigestSREDecisionInput)
+}
+
+// PrepareAcceptedMetadataDecision is the unmounted metadata-v1 preparation
+// candidate. The trusted future Activity must derive executionID from its
+// authenticated Temporal context. The immutable Run input and domain-separated
+// digest distinguish this checkpoint from SRE; the existing SRE authority
+// rechecks its own input schema and cannot expose this checkpoint. This method
+// does not verify enrollment, authorize Decision calls, or permit dispatch.
+func (s *Store) PrepareAcceptedMetadataDecision(ctx context.Context, ref run.AcceptedDecisionRef, executionID string) (run.DecisionCheckpoint, error) {
+	return s.prepareAcceptedDecision(ctx, ref, executionID, run.DigestMetadataDecisionInput)
+}
+
+func (s *Store) prepareAcceptedDecision(ctx context.Context, ref run.AcceptedDecisionRef, executionID string, digestInput func([]byte) (string, error)) (run.DecisionCheckpoint, error) {
 	var empty run.DecisionCheckpoint
 	execution, err := uuid.Parse(executionID)
 	if ref.Validate() != nil || err != nil || execution.String() != executionID {
@@ -88,7 +102,7 @@ func (s *Store) PrepareAcceptedDecision(ctx context.Context, ref run.AcceptedDec
 		return empty, run.ErrRepositoryUnavailable
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	checkpoint, err := readDecisionPreparation(ctx, tx, rel, ref, true)
+	checkpoint, err := readDecisionPreparation(ctx, tx, rel, ref, true, digestInput)
 	if err != nil {
 		return empty, err
 	}
