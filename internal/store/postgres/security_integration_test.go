@@ -123,6 +123,10 @@ func TestSecurityAuditTruncateGuardUpgradesPreviouslyAppliedV4(t *testing.T) {
 		"DROP FUNCTION reject_runtime_circuit_breaker_mutation()",
 		"DROP TRIGGER runtime_circuit_breaker_transition ON runtime_circuit_breakers",
 		"DROP FUNCTION enforce_runtime_circuit_breaker_transition()",
+		"DROP TRIGGER runtime_outbox_start_profile ON runtime_outbox",
+		"DROP FUNCTION route_runtime_start_profile()",
+		"DROP INDEX runtime_outbox_finance_start_claim_idx",
+		"DELETE FROM runtime_schema_migrations WHERE version = 23",
 		"DELETE FROM runtime_schema_migrations WHERE version = 16",
 		"DELETE FROM runtime_schema_migrations WHERE version = 15",
 		"DELETE FROM runtime_schema_migrations WHERE version = 14",
@@ -175,8 +179,8 @@ func TestSecurityAuditTruncateGuardUpgradesPreviouslyAppliedV4(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT max(version) FROM runtime_schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 22 {
-		t.Fatalf("migration version after v4-to-latest upgrade = %d, want 22", version)
+	if version != 23 {
+		t.Fatalf("migration version after v4-to-latest upgrade = %d, want 23", version)
 	}
 	if _, err := pool.Exec(ctx, `TRUNCATE runtime_security_audit_events`); err == nil {
 		t.Fatal("previously applied v4 database still permits audit TRUNCATE")
@@ -489,6 +493,10 @@ func TestSecurityMigrationV4RollsBackAtomically(t *testing.T) {
 		"DROP FUNCTION reject_runtime_circuit_breaker_mutation()",
 		"DROP TRIGGER runtime_circuit_breaker_transition ON runtime_circuit_breakers",
 		"DROP FUNCTION enforce_runtime_circuit_breaker_transition()",
+		"DROP TRIGGER runtime_outbox_start_profile ON runtime_outbox",
+		"DROP FUNCTION route_runtime_start_profile()",
+		"DROP INDEX runtime_outbox_finance_start_claim_idx",
+		"DELETE FROM runtime_schema_migrations WHERE version = 23",
 		"DELETE FROM runtime_schema_migrations WHERE version = 16",
 		"DELETE FROM runtime_schema_migrations WHERE version = 15",
 		"DELETE FROM runtime_schema_migrations WHERE version = 14",
