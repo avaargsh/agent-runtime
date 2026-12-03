@@ -18,6 +18,17 @@ rewrite its profile, or assume no effect. Delivered events are kept as
 historical evidence. Migration startup checks the enabled trigger and
 its function definition; database administration remains a trusted boundary.
 
+### Competing development lineages
+
+The draft Coding checkpoint stack (#113) also uses migration 17 for a
+different SQL change. Do not compose the two draft branches or reuse a
+database migrated by the other branch. Startup checks the actual finance
+catalog even when version 17 exists in the ledger and rejects the wrong
+lineage without rewriting it or queued starts. Choose the merge order,
+then assign the later stack unused versions and rerun both clean-install
+and isolated upgrade checks. Do not renumber a migration already used in
+an authorized environment.
+
 ## Consumers
 
 Use `ClaimFinanceRuntimeStart`, `ReleaseFinanceRuntimeStart`, and

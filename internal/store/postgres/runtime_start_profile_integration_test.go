@@ -140,3 +140,37 @@ func TestRuntimeStartProfileStartupRejectsDisabledTrigger(t *testing.T) {
 		t.Fatalf("startup accepted disabled trigger: %v", err)
 	}
 }
+
+func TestRuntimeStartProfileRejectsVersion17FromOtherLineage(t *testing.T) {
+	pool, store := newTestStore(t)
+	ctx := context.Background()
+
+	// A different candidate can own version 17 without installing the finance
+	// catalog. Keep the ledger entry but reconstruct that catalog shape.
+	if _, err := pool.Exec(ctx, `
+		DROP TRIGGER runtime_outbox_start_profile ON runtime_outbox;
+		DROP FUNCTION route_runtime_start_profile();
+		DROP INDEX runtime_outbox_finance_start_claim_idx;`); err != nil {
+		t.Fatal(err)
+	}
+
+	req := testIntent()
+	req.Input = []byte(`{"schema":"data-agent.finance-query.v1"}`)
+	receipt, err := store.AcceptIntentWithPrincipal(ctx, req, trustedSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = store.Migrate(ctx)
+	if err == nil || !strings.Contains(err.Error(), "Runtime start profile catalog drift") {
+		t.Fatalf("startup accepted version 17 without the finance catalog: %v", err)
+	}
+	var applied int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM runtime_schema_migrations WHERE version=17").Scan(&applied); err != nil || applied != 1 {
+		t.Fatalf("existing migration evidence changed: count=%d err=%v", applied, err)
+	}
+	var event string
+	if err := pool.QueryRow(ctx, "SELECT event_type FROM runtime_outbox WHERE aggregate_id=$1::uuid", receipt.RunID).Scan(&event); err != nil || event != "RUN_START_REQUESTED" {
+		t.Fatalf("rejected migration altered the queued start: event=%q err=%v", event, err)
+	}
+}
