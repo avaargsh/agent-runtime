@@ -73,17 +73,7 @@ jobs:
       - name: Real Metadata preparation Activity context and durable checkpoint
         run: |
           set -euo pipefail
-          go test -race -count=1 -v -run '^TestMetadataPreparationActivityRealTemporal
-        run: |
-          set -euo pipefail
-          go test -race -count=1 -v -run '^TestBusinessWorkflowConsumesFencedDecision$' ./internal/store/postgres | tee "${RUNNER_TEMP}/continuation-test.log"
-          grep -Fq -- '--- PASS: TestBusinessWorkflowConsumesFencedDecision ' "${RUNNER_TEMP}/continuation-test.log"
-
-# Uses pinned Temporal CLI v1.10.0 with a file-backed SQLite dev server.
-# Local continuation test uses synthetic receipt digests; the pinned ACP
-# gate verifies actual Decision mTLS, source revocation and worker recovery.
-# No protected side effects or production workflow promotion.
- ./internal/store/postgres | tee "${RUNNER_TEMP}/metadata-preparation-test.log"
+          go test -race -count=1 -v -run '^TestMetadataPreparationActivityRealTemporal$' ./internal/store/postgres | tee "${RUNNER_TEMP}/metadata-preparation-test.log"
           grep -Fq -- '--- PASS: TestMetadataPreparationActivityRealTemporal ' "${RUNNER_TEMP}/metadata-preparation-test.log"
 
       - name: Real Temporal business continuation after a wake hint
