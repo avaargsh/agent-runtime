@@ -21,6 +21,9 @@ func TestMetadataCheckpointReusesImmutableRunAndTurn(t *testing.T) {
 	command := testIntent()
 	command.Input = metadataCheckpointInput()
 	principal := trustedSnapshot()
+	// Match the SRE authority's actor/subject requirement so the denial
+	// below exercises protocol isolation, not an unrelated identity gate.
+	principal.ActorID = principal.SubjectID
 	receipt, err := store.AcceptIntentWithPrincipal(ctx, command, principal)
 	if err != nil {
 		t.Fatal(err)
@@ -55,8 +58,8 @@ func TestMetadataCheckpointReusesImmutableRunAndTurn(t *testing.T) {
 	if _, err := store.PrepareAcceptedMetadataDecision(ctx, ref, secondTemporalExecutionID); err == nil {
 		t.Fatal("second execution obtained checkpoint")
 	}
-	if _, err := store.GetDecisionAuthority(ctx, ref.TenantID, ref.RunID, first.TurnID); err == nil {
-		t.Fatal("SRE authority exposed a metadata checkpoint")
+	if got, err := store.GetDecisionAuthority(ctx, ref.TenantID, ref.RunID, first.TurnID); err == nil || got != (run.DecisionAuthority{}) {
+		t.Fatalf("SRE authority exposed a metadata checkpoint: %+v %v", got, err)
 	}
 	var checkpoints, attempts, turns int
 	if err := pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runtime_decision_checkpoints), (SELECT count(*) FROM runtime_run_attempts), (SELECT count(*) FROM runtime_decision_turns)").Scan(&checkpoints, &attempts, &turns); err != nil || checkpoints != 1 || attempts != 1 || turns != 1 {
