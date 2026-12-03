@@ -87,6 +87,15 @@ jobs:
               grep -Fq -- "--- PASS: TestRuntimeStartProfileExactLeaseBinding/$profile/$operation (" "$log"
             done
           done
+      - name: Require finance dispatcher durable ACK recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/finance-dispatch-recovery.log"
+          go test -race -count=1 -v -run '^TestFinanceDispatcherPostgresLostACKRecovery$' ./internal/store/postgres | tee "$log"
+          for phase in before-ack-commit after-ack-commit; do
+            grep -Fq -- "--- PASS: TestFinanceDispatcherPostgresLostACKRecovery/$phase (" "$log"
+          done
       - name: Require real mTLS lifecycle observation of every terminal fixture
         shell: bash
         run: |
