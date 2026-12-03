@@ -117,8 +117,12 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 	if schema == "" {
 		schema = "public"
 	}
+	return verifyAuthorityReadOnlyRole(ctx, s.pool, schema, false)
+}
+
+func verifyAuthorityReadOnlyRole(ctx context.Context, q checkpointQueryer, schema string, metadata bool) error {
 	var valid bool
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		WITH required(relname) AS (
 			VALUES
 				('runs'),
@@ -127,6 +131,7 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 				('runtime_current_attempts'),
 				('runtime_decision_turns'),
 				('runtime_circuit_breakers')
+			UNION ALL SELECT 'runtime_decision_checkpoints' WHERE $2::boolean
 		),
 		persistent_tables AS (
 			SELECT c.relname
@@ -153,8 +158,9 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 				WHERE granted_role.rolname<>current_user
 				  AND pg_has_role(current_user,granted_role.rolname,'MEMBER')
 			)
-			AND (SELECT count(*) FROM persistent_tables)=6
-			AND count(*)=6
+			AND (SELECT count(*) FROM persistent_tables)=(CASE WHEN $2::boolean THEN 7 ELSE 6 END)
+			AND count(*)=(CASE WHEN $2::boolean THEN 7 ELSE 6 END)
+			AND (NOT $2::boolean OR (session_user=current_user AND current_setting('transaction_read_only')='on'))
 			AND bool_and(
 				has_table_privilege(current_user,format('%I.%I',$1,relname),'SELECT')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'INSERT')
@@ -163,9 +169,14 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'TRUNCATE')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'REFERENCES')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'TRIGGER')
+				AND (NOT $2::boolean OR (
+					NOT has_any_column_privilege(current_user,format('%I.%I',$1,relname),'INSERT')
+					AND NOT has_any_column_privilege(current_user,format('%I.%I',$1,relname),'UPDATE')
+					AND NOT has_any_column_privilege(current_user,format('%I.%I',$1,relname),'REFERENCES')
+				))
 			)
 		FROM required
-	`, schema).Scan(&valid)
+	`, schema, metadata).Scan(&valid)
 	if err != nil || !valid {
 		return ErrGuardAuthorityDBRoleNotReadOnly
 	}
