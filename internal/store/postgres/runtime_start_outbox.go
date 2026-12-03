@@ -134,19 +134,30 @@ func (s *Store) acknowledgeRuntimeStart(ctx context.Context, lease RuntimeStartL
 	if !validRuntimeStartLease(lease) {
 		return ErrInvalidRuntimeStartLease
 	}
-	_, _, outboxTable, err := s.runIntentRelations()
+	runTable, _, outboxTable, err := s.runIntentRelations()
 	if err != nil {
 		return err
 	}
 	tag, err := s.pool.Exec(ctx, fmt.Sprintf(`
-		UPDATE %s
+		UPDATE %s AS o
 		SET delivered_at = clock_timestamp(), lease_owner = NULL,
 			lease_expires_at = NULL, last_error = NULL
-		WHERE outbox_id = $1::uuid AND tenant_id = $2
-		  AND aggregate_id = $3::uuid AND event_type = $6
-		  AND delivered_at IS NULL AND attempts = $4
-		  AND lease_owner = $5 AND lease_expires_at > clock_timestamp()
-	`, outboxTable), lease.OutboxID, lease.TenantID, lease.RunID, lease.Attempt, lease.Owner, eventType)
+		FROM %s AS r
+		WHERE o.outbox_id = $1::uuid AND o.tenant_id = $2
+		  AND o.aggregate_id = $3::uuid AND o.event_type = $6
+		  AND o.delivered_at IS NULL AND o.attempts = $4
+		  AND o.lease_owner = $5 AND o.lease_expires_at > clock_timestamp()
+		  AND r.run_id = o.aggregate_id AND r.tenant_id = o.tenant_id
+		  AND r.run_intent_id::text = $7 AND r.source_request_digest = $8 AND r.workflow_id = $9
+		  AND ((r.input->>'schema') IS NOT DISTINCT FROM 'data-agent.finance-query.v1')
+		       = ($6 = 'RUN_START_REQUESTED_FINANCE_V1')
+		  AND o.payload->>'tenant_id' = r.tenant_id
+		  AND o.payload->>'run_id' = r.run_id::text
+		  AND o.payload->>'run_intent_id' = r.run_intent_id::text
+		  AND o.payload->>'request_digest' = r.source_request_digest
+		  AND o.payload->>'workflow_id' = r.workflow_id
+	`, outboxTable, runTable), lease.OutboxID, lease.TenantID, lease.RunID, lease.Attempt, lease.Owner, eventType,
+		lease.RunIntentID, lease.RequestDigest, lease.WorkflowID)
 	if err != nil {
 		return fmt.Errorf("acknowledge Runtime start Outbox: %w", err)
 	}
@@ -175,20 +186,31 @@ func (s *Store) releaseRuntimeStart(ctx context.Context, lease RuntimeStartLease
 	if !validRuntimeStartLease(lease) || retryDelay < time.Microsecond {
 		return ErrInvalidRuntimeStartLease
 	}
-	_, _, outboxTable, err := s.runIntentRelations()
+	runTable, _, outboxTable, err := s.runIntentRelations()
 	if err != nil {
 		return err
 	}
 	tag, err := s.pool.Exec(ctx, fmt.Sprintf(`
-		UPDATE %s
+		UPDATE %s AS o
 		SET available_at = clock_timestamp() + ($6::bigint * interval '1 microsecond'),
 			lease_owner = NULL, lease_expires_at = NULL,
 			last_error = 'TEMPORAL_ACK_UNCERTAIN'
-		WHERE outbox_id = $1::uuid AND tenant_id = $2
-		  AND aggregate_id = $3::uuid AND event_type = $7
-		  AND delivered_at IS NULL AND attempts = $4
-		  AND lease_owner = $5 AND lease_expires_at > clock_timestamp()
-	`, outboxTable), lease.OutboxID, lease.TenantID, lease.RunID, lease.Attempt, lease.Owner, retryDelay.Microseconds(), eventType)
+		FROM %s AS r
+		WHERE o.outbox_id = $1::uuid AND o.tenant_id = $2
+		  AND o.aggregate_id = $3::uuid AND o.event_type = $7
+		  AND o.delivered_at IS NULL AND o.attempts = $4
+		  AND o.lease_owner = $5 AND o.lease_expires_at > clock_timestamp()
+		  AND r.run_id = o.aggregate_id AND r.tenant_id = o.tenant_id
+		  AND r.run_intent_id::text = $8 AND r.source_request_digest = $9 AND r.workflow_id = $10
+		  AND ((r.input->>'schema') IS NOT DISTINCT FROM 'data-agent.finance-query.v1')
+		       = ($7 = 'RUN_START_REQUESTED_FINANCE_V1')
+		  AND o.payload->>'tenant_id' = r.tenant_id
+		  AND o.payload->>'run_id' = r.run_id::text
+		  AND o.payload->>'run_intent_id' = r.run_intent_id::text
+		  AND o.payload->>'request_digest' = r.source_request_digest
+		  AND o.payload->>'workflow_id' = r.workflow_id
+	`, outboxTable, runTable), lease.OutboxID, lease.TenantID, lease.RunID, lease.Attempt, lease.Owner, retryDelay.Microseconds(), eventType,
+		lease.RunIntentID, lease.RequestDigest, lease.WorkflowID)
 	if err != nil {
 		return fmt.Errorf("release Runtime start Outbox: %w", err)
 	}

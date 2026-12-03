@@ -30,8 +30,11 @@ Do not rewrite an existing migration ledger to combine lineages.
 Use `ClaimFinanceRuntimeStart`, `ReleaseFinanceRuntimeStart`, and
 `AcknowledgeFinanceRuntimeStart` together. The existing methods continue
 to service the legacy queue. ACK and release validate the correct event
-type, lease owner, attempt counter and expiration. No finance dispatcher,
-Worker, or independent authorization is registered by this migration.
+type, lease owner, attempt counter and expiration, plus the original
+RunIntent ID, request digest and Workflow ID against the persisted Run
+and Outbox payload. Mismatches leave the existing lease unchanged. No
+finance dispatcher, Worker, or independent authorization is registered by
+this migration.
 
 To exercise the isolation and upgrade invariants, set `TEST_DATABASE_URL`
 to a disposable PostgreSQL database and run

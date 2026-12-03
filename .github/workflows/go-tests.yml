@@ -76,6 +76,17 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run PostgreSQL integration tests
         run: go test -race -count=1 ./internal/store/postgres/...
+      - name: Require exact Runtime start lease binding in both profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/runtime-start-binding.log"
+          go test -race -count=1 -v -run '^TestRuntimeStartProfileExactLeaseBinding$' ./internal/store/postgres | tee "$log"
+          for profile in legacy finance; do
+            for operation in ack release; do
+              grep -Fq -- "--- PASS: TestRuntimeStartProfileExactLeaseBinding/$profile/$operation (" "$log"
+            done
+          done
       - name: Require real mTLS lifecycle observation of every terminal fixture
         shell: bash
         run: |

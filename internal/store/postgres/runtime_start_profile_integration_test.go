@@ -174,3 +174,83 @@ func TestRuntimeStartProfileRejectsVersion23FromOtherLineage(t *testing.T) {
 		t.Fatalf("rejected migration altered the queued start: event=%q err=%v", event, err)
 	}
 }
+
+// ACK and release must not accept a lease whose immutable admission binding
+// differs from the Run or whose persisted Outbox payload has drifted.
+func TestRuntimeStartProfileExactLeaseBinding(t *testing.T) {
+	for _, profile := range []string{"legacy", "finance"} {
+		for _, operation := range []string{"ack", "release"} {
+			t.Run(profile+"/"+operation, func(t *testing.T) {
+				pool, store := newTestStore(t)
+				ctx := context.Background()
+				req := testIntent()
+				claim, ack, release := store.ClaimRuntimeStart, store.AcknowledgeRuntimeStart, store.ReleaseRuntimeStart
+				if profile == "finance" {
+					req.Input = []byte(`{"schema":"data-agent.finance-query.v1"}`)
+					claim, ack, release = store.ClaimFinanceRuntimeStart, store.AcknowledgeFinanceRuntimeStart, store.ReleaseFinanceRuntimeStart
+				}
+				if _, err := store.AcceptIntentWithPrincipal(ctx, req, trustedSnapshot()); err != nil {
+					t.Fatal(err)
+				}
+				lease, found, err := claim(ctx, "worker", time.Minute)
+				if err != nil || !found {
+					t.Fatalf("claim: found=%v err=%v", found, err)
+				}
+				mutate := func(l postgres.RuntimeStartLease) error {
+					if operation == "ack" {
+						return ack(ctx, l)
+					}
+					return release(ctx, l, time.Microsecond)
+				}
+				assertUnchanged := func() {
+					t.Helper()
+					var held bool
+					if err := pool.QueryRow(ctx, `SELECT delivered_at IS NULL AND lease_owner=$2
+						AND attempts=$3 AND lease_expires_at > clock_timestamp()
+						AND last_error IS NULL FROM runtime_outbox WHERE outbox_id=$1::uuid`,
+						lease.OutboxID, lease.Owner, lease.Attempt).Scan(&held); err != nil || !held {
+						t.Fatalf("rejected operation changed the lease: held=%v err=%v", held, err)
+					}
+				}
+				wrongIntent := lease
+				wrongIntent.RunIntentID = "22222222-2222-4222-8222-222222222222"
+				wrongDigest := lease
+				wrongDigest.RequestDigest = "sha256:" + strings.Repeat("0", 64)
+				for _, wrong := range []postgres.RuntimeStartLease{wrongIntent, wrongDigest} {
+					if err := mutate(wrong); !errors.Is(err, postgres.ErrRuntimeStartLeaseLost) {
+						t.Fatalf("wrong admission binding accepted: %v", err)
+					}
+					assertUnchanged()
+				}
+				setPayloadDigest := func(digest string) {
+					t.Helper()
+					if _, err := pool.Exec(ctx, `UPDATE runtime_outbox
+						SET payload=jsonb_set(payload,'{request_digest}',to_jsonb($2::text))
+						WHERE outbox_id=$1::uuid`, lease.OutboxID, digest); err != nil {
+						t.Fatal(err)
+					}
+				}
+				setPayloadDigest(wrongDigest.RequestDigest)
+				if err := mutate(lease); !errors.Is(err, postgres.ErrRuntimeStartLeaseLost) {
+					t.Fatalf("drifted persisted payload accepted: %v", err)
+				}
+				assertUnchanged()
+				setPayloadDigest(lease.RequestDigest)
+				if err := mutate(lease); err != nil {
+					t.Fatalf("exact original binding rejected: %v", err)
+				}
+				if operation == "release" {
+					recovered, found, err := claim(ctx, "recovery", time.Minute)
+					if err != nil || !found || recovered.OutboxID != lease.OutboxID ||
+						recovered.RunID != lease.RunID || recovered.RunIntentID != lease.RunIntentID ||
+						recovered.RequestDigest != lease.RequestDigest || recovered.Attempt != lease.Attempt+1 {
+						t.Fatalf("recovery changed original identity: %+v found=%v err=%v", recovered, found, err)
+					}
+					if err := ack(ctx, recovered); err != nil {
+						t.Fatalf("recovery ACK: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
