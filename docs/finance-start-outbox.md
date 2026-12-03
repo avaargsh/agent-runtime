@@ -1,0 +1,32 @@
+# Finance start Outbox routing
+
+Migration 17 separates the start event for an ACP Run with the immutable
+input schema `data-agent.finance-query.v1`. Its event type is
+`RUN_START_REQUESTED_FINANCE_V1`; existing consumers still claim only
+`RUN_START_REQUESTED`. The trigger also classifies inserts from old Runtime
+writers. This is routing, not acceptance of a finance query or permission
+to start a production Worker.
+
+## Upgrade
+
+Run the Runtime migration before enabling a finance consumer. Its Outbox
+table lock serializes the upgrade with start writes. Only a pending,
+never-claimed finance event can be reclassified. A pending finance event
+with a claim history blocks the migration: use the original Temporal
+history to resolve it separately. Do not clear the attempt counter,
+rewrite its profile, or assume no effect. Delivered events are kept as
+historical evidence. Migration startup checks the enabled trigger and
+its function definition; database administration remains a trusted boundary.
+
+## Consumers
+
+Use `ClaimFinanceRuntimeStart`, `ReleaseFinanceRuntimeStart`, and
+`AcknowledgeFinanceRuntimeStart` together. The existing methods continue
+to service the legacy queue. ACK and release validate the correct event
+type, lease owner, attempt counter and expiration. No finance dispatcher,
+Worker, or independent authorization is registered by this migration.
+
+To exercise the isolation and upgrade invariants, set `TEST_DATABASE_URL`
+to a disposable PostgreSQL database and run
+`go test -race ./internal/store/postgres -run '^TestRuntimeStart'`.
+The tests create and clean up their own schema.
