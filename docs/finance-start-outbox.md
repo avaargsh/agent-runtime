@@ -30,3 +30,11 @@ To exercise the isolation and upgrade invariants, set `TEST_DATABASE_URL`
 to a disposable PostgreSQL database and run
 `go test -race ./internal/store/postgres -run '^TestRuntimeStart'`.
 The tests create and clean up their own schema.
+
+The opt-in `startdispatch.DispatchFinanceOnce` connects the finance claim
+to a caller-supplied, namespace-scoped history verifier. It uses the start
+method only on the first lease and the inspect-only method on recovery.
+It persists the Runtime Attempt and Turn before acknowledging the Outbox
+lease. An acknowledgement failure after identity persistence leaves the
+original lease to expire. The function still does not signal or execute
+the finance Activity.
