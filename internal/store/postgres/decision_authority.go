@@ -15,6 +15,22 @@ import (
 // breaker in one statement. No caller supplied context or raw input leaves
 // this boundary. The caller must authenticate the Decision workload first.
 func (s *Store) GetDecisionAuthority(ctx context.Context, tenant, runID, invocationID string) (run.DecisionAuthority, error) {
+	return s.getBusinessDecisionAuthority(ctx, tenant, runID, invocationID, false)
+}
+
+// GetMetadataDecisionAuthority is an unpublished read-only Runtime observation.
+// A future dedicated listener must authenticate its Decision peer and enforce
+// the read-only database role. It does not resolve ACP enrollment or release,
+// authorize Decision publication, or produce a Guard Permit.
+func (s *Store) GetMetadataDecisionAuthority(ctx context.Context, tenant, runID, invocationID string) (run.MetadataDecisionAuthority, error) {
+	a, err := s.getBusinessDecisionAuthority(ctx, tenant, runID, invocationID, true)
+	if err != nil {
+		return run.MetadataDecisionAuthority{}, err
+	}
+	return run.MetadataDecisionAuthority(a), nil
+}
+
+func (s *Store) getBusinessDecisionAuthority(ctx context.Context, tenant, runID, invocationID string, metadata bool) (run.DecisionAuthority, error) {
 	var empty run.DecisionAuthority
 	if s == nil || s.pool == nil {
 		return empty, run.ErrRepositoryUnavailable
@@ -32,7 +48,7 @@ func (s *Store) GetDecisionAuthority(ctx context.Context, tenant, runID, invocat
 	if err != nil {
 		return empty, err
 	}
-	return readDecisionAuthority(ctx, s.pool, rel, tenant, runID, invocationID, false)
+	return readBusinessDecisionAuthority(ctx, s.pool, rel, tenant, runID, invocationID, false, metadata)
 }
 
 // The acceptance transaction locks the exact active Run and breaker rows;
@@ -41,6 +57,10 @@ func (s *Store) GetDecisionAuthority(ctx context.Context, tenant, runID, invocat
 // continuation exists. Supported Attempt writers use the canonical Run lock;
 // this snapshot check is not a fence against privileged out-of-band DML.
 func readDecisionAuthority(ctx context.Context, q checkpointQueryer, rel checkpointRelations, tenant, runID, invocationID string, lock bool) (run.DecisionAuthority, error) {
+	return readBusinessDecisionAuthority(ctx, q, rel, tenant, runID, invocationID, lock, false)
+}
+
+func readBusinessDecisionAuthority(ctx context.Context, q checkpointQueryer, rel checkpointRelations, tenant, runID, invocationID string, lock, metadata bool) (run.DecisionAuthority, error) {
 	var empty run.DecisionAuthority
 	var a run.DecisionAuthority
 	var principal run.PrincipalSnapshot
@@ -81,6 +101,18 @@ func readDecisionAuthority(ctx context.Context, q checkpointQueryer, rel checkpo
 		      AND other_attempt.run_attempt_id<>a.run_attempt_id
 		  )
 	`, rel.runs, rel.principals, rel.checkpoints, rel.attempts, rel.turns, rel.breakers, rel.currentAttempts, rel.attempts)
+	if metadata {
+		// A first-turn checkpoint cannot authorize a later or superseded Turn.
+		// This is a point-in-time read, not an effect-time fence.
+		query += fmt.Sprintf(`
+		  AND b.epoch=1
+		  AND NOT EXISTS (
+		    SELECT 1 FROM %s AS newer_turn
+		    WHERE newer_turn.tenant_id=t.tenant_id AND newer_turn.run_id=t.run_id
+		      AND newer_turn.run_attempt_id=t.run_attempt_id AND newer_turn.turn_index>t.turn_index
+		  )
+		`, rel.turns)
+	}
 	if lock {
 		query += " FOR UPDATE OF r FOR SHARE OF b"
 	}
@@ -99,8 +131,19 @@ func readDecisionAuthority(ctx context.Context, q checkpointQueryer, rel checkpo
 	principal.ProjectID, principal.SubjectID, principal.ActorID = a.ProjectID, a.SubjectID, a.ActorID
 	principal.PolicyRevision, principal.ConfigDigest = a.PolicyRevision, a.ConfigDigest
 	a.SchemaVersion = run.DecisionAuthoritySchema
-	digest, err := run.DigestSREDecisionInput(input)
-	if err != nil || digest != a.InputDigest || principal.Validate() != nil || a.Validate() != nil ||
+	digestInput := run.DigestSREDecisionInput
+	if metadata {
+		a.SchemaVersion = run.MetadataDecisionAuthoritySchema
+		digestInput = run.DigestMetadataDecisionInput
+	}
+	digest, err := digestInput(input)
+	valid := false
+	if metadata {
+		valid = run.MetadataDecisionAuthority(a).Validate() == nil
+	} else {
+		valid = a.Validate() == nil
+	}
+	if err != nil || digest != a.InputDigest || principal.Validate() != nil || !valid ||
 		a.TenantID != tenant || a.RunID != runID || a.InvocationID != invocationID {
 		return empty, run.ErrRepositoryUnavailable
 	}
