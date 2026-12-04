@@ -76,6 +76,15 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run PostgreSQL integration tests
         run: go test -race -count=1 ./internal/store/postgres/...
+      - name: Require real Decision authority database startup fence
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/decision-authority-startup.log"
+          go test -race -count=1 -v -run '^TestDecisionAuthorityDatabaseStartup$' ./cmd/decision-authority-api | tee "$log"
+          for phase in privileged_writer missing_current_attempt_select column_update ambiguous_search_path select_only_reader; do
+            grep -Fq -- "--- PASS: TestDecisionAuthorityDatabaseStartup/$phase (" "$log"
+          done
       - name: Require exact Runtime start lease binding in both profiles
         shell: bash
         run: |
