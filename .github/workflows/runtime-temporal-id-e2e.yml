@@ -66,6 +66,15 @@ jobs:
       - name: Real Temporal Server + Worker restart, durable Workflow ID and PostgreSQL fencing
         run: go test -race -count=1 -v -run '^(TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity|TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart|TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow|TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK)$' ./internal/store/postgres
 
+      - name: Real Temporal finance validation history and inspect-only recovery
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestFinanceTemporalStartValidation$' ./internal/store/postgres | tee "${RUNNER_TEMP}/finance-history.log"
+          for phase in lost_start_ack wrong_workflow wrong_queue wrong_payload missing_history; do
+            grep -Fq -- "--- PASS: TestFinanceTemporalStartValidation/$phase " "${RUNNER_TEMP}/finance-history.log"
+          done
+          grep -Fq 'FINANCE_TEMPORAL_START_RECOVERY_PASS:' "${RUNNER_TEMP}/finance-history.log"
+
       - name: Real Worker SIGKILL after business checkpoint commit and before ACK
         run: |
           set -euo pipefail

@@ -48,3 +48,16 @@ It persists the Runtime Attempt and Turn before acknowledging the Outbox
 lease. An acknowledgement failure after identity persistence leaves the
 original lease to expire. The function still does not signal or execute
 the finance Activity.
+
+### Disposable real-history validation
+
+`NewDisposableFinanceStart` implements the verifier using the SDK client's
+actual Describe and first history event. It pins the validation-only
+workflow type, queue, original execution ID and exact serialized lease
+input. The caller must provision a disposable namespace and its client;
+the adapter does not attest that configuration. No Worker is registered
+for this validation queue and no finance Activity is scheduled. Never
+route production events into it. A lost Start acknowledgement is recovered
+by inspecting the original server history; missing or unrelated history
+does not trigger a second Start. Hosted Temporal CI requires the five
+named validation cases with real disposable PostgreSQL and Temporal.
