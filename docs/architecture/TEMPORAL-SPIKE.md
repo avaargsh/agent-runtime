@@ -1,5 +1,7 @@
 # Go Temporal / Python Decision Spike
 
+Historical notes. The current local path is the [Local quickstart](../../README.md#local-quickstart). The steps below expected `Accepted: hello` from an external Python plugin and a Worker that did not require PostgreSQL. `cmd/starter` against the current Worker ends in Temporal status `FAILED` (`malformed Run ID`) and does not call that plugin.
+
 Go 1.26 and Temporal Go SDK v1.50.0 pinned in go.mod. This is a smoke-test only: no DB, production API, authenticated plugin transport, privileged tools, model, approval, or durable invocation ledger.
 
 1. Run `temporal server start-dev`.
