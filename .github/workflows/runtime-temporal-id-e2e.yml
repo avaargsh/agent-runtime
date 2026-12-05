@@ -66,6 +66,14 @@ jobs:
       - name: Real Temporal Server + Worker restart, durable Workflow ID and PostgreSQL fencing
         run: go test -race -count=1 -v -run '^(TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity|TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart|TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow|TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK)$' ./internal/store/postgres
 
+      - name: Real Temporal incident candidate denied after lost start ACK
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/incident-candidate-temporal.log"
+          go test -race -count=1 -v -run '^TestIncidentEvidenceCandidateTemporalDenialAfterLostACK$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestIncidentEvidenceCandidateTemporalDenialAfterLostACK ' "$log"
+          grep -Fq 'INCIDENT_CANDIDATE_DENIAL_PASS: starts=1 delivered=1 attempts=0 turns=0 checkpoints=0' "$log"
+
       - name: Real Temporal finance validation history and inspect-only recovery
         run: |
           set -euo pipefail

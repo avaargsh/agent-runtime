@@ -76,6 +76,15 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run PostgreSQL integration tests
         run: go test -race -count=1 ./internal/store/postgres/...
+      - name: Require durable incident candidate denial
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/incident-candidate.log"
+          go test -race -count=1 -v -run '^TestIncidentEvidenceCandidateDurableBoundary$' ./internal/store/postgres | tee "$log"
+          for phase in candidate_only candidate_injected; do
+            grep -Fq -- "--- PASS: TestIncidentEvidenceCandidateDurableBoundary/$phase (" "$log"
+          done
       - name: Require real Decision authority database startup fence
         shell: bash
         run: |
