@@ -1,0 +1,59 @@
+{
+  "answer_releasable": false,
+  "asset_candidates": [
+    {
+      "digest": "sha256:7c290ae9d7f8b26344f1714b11b35387ab14f71af192aeb8debe24736babfd3c",
+      "path": "incidents/endpoint-3f4f0e72d0d08e83b423d8a0efcc23ef3f0bf130c909809cccfce57cf97ac706/data-comparison-7c290ae9d7f8b26344f1714b11b35387ab14f71af192aeb8debe24736babfd3c.json",
+      "size_bytes": 2181
+    },
+    {
+      "digest": "sha256:bbcb0286ba9a910ad7e0c2613f427a0f6c02effc036c586ace51825334526170",
+      "path": "incidents/endpoint-3f4f0e72d0d08e83b423d8a0efcc23ef3f0bf130c909809cccfce57cf97ac706/sre-rca-bbcb0286ba9a910ad7e0c2613f427a0f6c02effc036c586ace51825334526170.json",
+      "size_bytes": 14334
+    },
+    {
+      "digest": "sha256:cb207bb77e776059965c85b1d3db04a755d6b6d3bb3c1a48a28e0e60957b3cf0",
+      "path": "incidents/endpoint-3f4f0e72d0d08e83b423d8a0efcc23ef3f0bf130c909809cccfce57cf97ac706/usage-export-cb207bb77e776059965c85b1d3db04a755d6b6d3bb3c1a48a28e0e60957b3cf0.json",
+      "size_bytes": 641
+    }
+  ],
+  "binding_sha256": "2e1e3861e64dca0b72896d1dd5cc53d8dfaa4939a20dbcaffc4ef2988e78cc29",
+  "business_impact_verified": false,
+  "data_origin": "SYNTHETIC",
+  "execution_authorized": false,
+  "iam_verified": false,
+  "incident_end": "2026-12-05T00:02:00Z",
+  "incident_id": "endpoint-3f4f0e72d0d08e83b423d8a0efcc23ef3f0bf130c909809cccfce57cf97ac706",
+  "incident_start": "2026-12-05T00:00:00Z",
+  "reported_sre_context": {
+    "endpoint_capture_sha256": "3f4f0e72d0d08e83b423d8a0efcc23ef3f0bf130c909809cccfce57cf97ac706",
+    "gpu_capture_sha256": "4d47343fcb810c5b9ceadf646b2d5d46046a6159498f684351ceb24bc321afa5",
+    "reported_endpoint_classification": "NO_READY_ENDPOINTS_OBSERVED",
+    "reported_reference_state": "REPORTED_POD_REFERENCE_MATCH"
+  },
+  "root_cause_verified": false,
+  "run_intent_verified": false,
+  "same_cluster_verified": false,
+  "schema_version": "acp.incident-evidence-asset-candidates/v1",
+  "service_scope": {
+    "cluster_id": "cluster-a",
+    "namespace": "demo",
+    "service_name": "checkout",
+    "service_uid": "demo-service",
+    "tenant_id": "tenant-a"
+  },
+  "signed_evidence": false,
+  "source_authenticated": false,
+  "source_event_completeness_verified": false,
+  "status": "UNVERIFIED_ASSET_CANDIDATES_ONLY",
+  "target": {
+    "project_id": "project-a",
+    "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "run_intent_id": "11111111-1111-4111-8111-111111111111",
+    "session_id": "session-a",
+    "tenant_id": "tenant-a",
+    "workspace_id": "workspace-a"
+  },
+  "task_created": false,
+  "workspace_committed": false
+}
