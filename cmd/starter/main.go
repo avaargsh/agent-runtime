@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/avaargsh/agent-runtime/internal/decision"
+	"github.com/avaargsh/agent-runtime/internal/tracecontext"
 	"github.com/avaargsh/agent-runtime/internal/workflows"
 	"go.temporal.io/sdk/client"
 )
@@ -16,7 +17,7 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:7233"
 	}
-	c, err := client.Dial(client.Options{HostPort: addr})
+	c, err := client.Dial(tracecontext.ClientOptions(addr))
 	if err != nil {
 		log.Fatal(err)
 	}

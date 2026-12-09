@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,17 +15,45 @@ import (
 	"github.com/avaargsh/agent-runtime/internal/activities"
 	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
+	"github.com/avaargsh/agent-runtime/internal/tracecontext"
 	"github.com/avaargsh/agent-runtime/internal/workflows"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/propagation"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/proto"
 )
+
+const (
+	recoveryTraceParent    = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	recoveryMetadataCanary = "trace-metadata-must-not-enter-history"
+)
+
+func checkCheckpointTrace(ctx context.Context, want string) error {
+	if want == "" {
+		return nil
+	}
+	if got := tracecontext.TraceParent(ctx); got != want {
+		return fmt.Errorf("checkpoint Activity traceparent = %q, want %q", got, want)
+	}
+	if baggage.FromContext(ctx).Len() != 0 {
+		return errors.New("baggage leaked into checkpoint Activity")
+	}
+	state := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, state)
+	if state.Get("tracestate") != "" {
+		return errors.New("tracestate leaked into checkpoint Activity")
+	}
+	return nil
+}
 
 // The child deliberately blocks ONLY after the real PostgreSQL transaction
 // has committed and before returning the Activity result. The parent uses
@@ -50,7 +79,7 @@ func TestAcceptedDecisionCheckpointWorkerProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	c, err := client.Dial(client.Options{HostPort: addr})
+	c, err := client.Dial(tracecontext.ClientOptions(addr))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +88,9 @@ func TestAcceptedDecisionCheckpointWorkerProcess(t *testing.T) {
 	w.RegisterWorkflowWithOptions(workflows.AcceptedDecision, workflow.RegisterOptions{Name: workflows.AcceptedDecisionWorkflow})
 	preparation := &activities.DecisionPreparation{Store: postgres.New(pool)}
 	w.RegisterActivityWithOptions(func(ctx context.Context, ref run.AcceptedDecisionRef) (run.DecisionCheckpoint, error) {
+		if err := checkCheckpointTrace(ctx, os.Getenv("RUNTIME_CHECKPOINT_TRACEPARENT")); err != nil {
+			return run.DecisionCheckpoint{}, err
+		}
 		checkpoint, err := preparation.PrepareAcceptedDecision(ctx, ref)
 		if err != nil {
 			return run.DecisionCheckpoint{}, err
@@ -97,7 +129,18 @@ func TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL(t *testing.T) {
 	ref := run.AcceptedDecisionRef{TenantID: receipt.TenantID, RunID: receipt.RunID,
 		WorkflowID: receipt.WorkflowID, RunIntentID: receipt.RunIntentID, RequestDigest: receipt.RequestDigest}
 	path := t.TempDir()
+	ctx = propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{
+		"traceparent": recoveryTraceParent,
+		"tracestate":  "vendor=" + recoveryMetadataCanary,
+	})
+	bag, err := baggage.Parse("credential=" + recoveryMetadataCanary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = baggage.ContextWithBaggage(ctx, bag)
+	options := tracecontext.ClientOptions("")
 	server, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
+		ClientOptions:  &options,
 		CachedDownload: testsuite.CachedDownload{Version: "v1.10.0"},
 		DBFilename:     filepath.Join(path, "history.db"),
 		LogLevel:       "error",
@@ -136,12 +179,14 @@ func recoverAcceptedDecisionWorker(t *testing.T, ctx context.Context, pool *pgxp
 		t.Fatal(err)
 	}
 	marker := filepath.Join(path, "checkpoint-committed")
+	wantTrace := tracecontext.TraceParent(ctx)
 	child := exec.CommandContext(ctx, bin, "-test.run=^TestAcceptedDecisionCheckpointWorkerProcess$", "-test.v")
 	child.Env = []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
 		"TEST_DATABASE_URL=" + dsn,
 		"RUNTIME_CHECKPOINT_WORKER=1", "RUNTIME_CHECKPOINT_SCHEMA=" + schema,
 		"RUNTIME_CHECKPOINT_TEMPORAL=" + frontend, "RUNTIME_CHECKPOINT_MARKER=" + marker,
+		"RUNTIME_CHECKPOINT_TRACEPARENT=" + wantTrace,
 	}
 	logFile, err := os.Create(filepath.Join(path, "worker.log"))
 	if err != nil {
@@ -189,7 +234,30 @@ func recoverAcceptedDecisionWorker(t *testing.T, ctx context.Context, pool *pgxp
 	// fault hook. Temporal retries the same logical preparation after timeout.
 	w := worker.New(c, workflows.AcceptedDecisionQueue, worker.Options{})
 	w.RegisterWorkflowWithOptions(workflows.AcceptedDecision, workflow.RegisterOptions{Name: workflows.AcceptedDecisionWorkflow})
-	w.RegisterActivity(&activities.DecisionPreparation{Store: postgres.New(pool)})
+	preparation := &activities.DecisionPreparation{Store: postgres.New(pool)}
+	recoveredAttempt := make(chan int32, 1)
+	if wantTrace == "" {
+		w.RegisterActivity(preparation)
+	} else {
+		w.RegisterActivityWithOptions(func(ctx context.Context, ref run.AcceptedDecisionRef) (run.DecisionCheckpoint, error) {
+			if err := checkCheckpointTrace(ctx, wantTrace); err != nil {
+				return run.DecisionCheckpoint{}, err
+			}
+			attempt := activity.GetInfo(ctx).Attempt
+			if attempt < 2 {
+				return run.DecisionCheckpoint{}, errors.New("replacement Worker did not retry the original Activity")
+			}
+			checkpoint, err := preparation.PrepareAcceptedDecision(ctx, ref)
+			if err == nil {
+				select {
+				case recoveredAttempt <- attempt:
+				default:
+				}
+			}
+			return checkpoint, err
+		}, activity.RegisterOptions{Name: "PrepareAcceptedDecision"})
+		w.RegisterActivityWithOptions(preparation.CancelPreparedDecision, activity.RegisterOptions{Name: "CancelPreparedDecision"})
+	}
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -227,6 +295,23 @@ func recoverAcceptedDecisionWorker(t *testing.T, ctx context.Context, pool *pgxp
 		checkpoints != 1 || turns != 1 || attempts != 1 || status != "RUNNING" {
 		t.Fatalf("recovery duplicated state or forged business success: %d/%d/%d/%s %v", checkpoints, turns, attempts, status, err)
 	}
+	if wantTrace != "" {
+		select {
+		case attempt := <-recoveredAttempt:
+			t.Logf("same traceparent recovered on Activity attempt %d after SIGKILL", attempt)
+		default:
+			t.Fatal("missing trace-preserving replacement Worker attempt")
+		}
+	}
+	seenStartTrace, seenActivityTrace := false, false
+	checkHeader := func(header *commonpb.Header) {
+		t.Helper()
+		var got string
+		payload := header.GetFields()["runtime.traceparent.v1"]
+		if payload == nil || converter.GetDefaultDataConverter().FromPayload(payload, &got) != nil || got != wantTrace {
+			t.Fatal("missing or changed traceparent in real Temporal history")
+		}
+	}
 	history := c.GetWorkflowHistory(ctx, ref.WorkflowID, executionID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	for history.HasNext() {
 		event, err := history.Next()
@@ -237,6 +322,22 @@ func recoverAcceptedDecisionWorker(t *testing.T, ctx context.Context, pool *pgxp
 		if err != nil || bytes.Contains(encoded, []byte(canary)) {
 			t.Fatal("raw business input escaped into Temporal history")
 		}
+		if wantTrace != "" {
+			if bytes.Contains(encoded, []byte(recoveryMetadataCanary)) {
+				t.Fatal("opaque trace metadata escaped into Temporal history")
+			}
+			if started := event.GetWorkflowExecutionStartedEventAttributes(); started != nil {
+				checkHeader(started.GetHeader())
+				seenStartTrace = true
+			}
+			if scheduled := event.GetActivityTaskScheduledEventAttributes(); scheduled != nil && scheduled.GetActivityType().GetName() == "PrepareAcceptedDecision" {
+				checkHeader(scheduled.GetHeader())
+				seenActivityTrace = true
+			}
+		}
+	}
+	if wantTrace != "" && (!seenStartTrace || !seenActivityTrace) {
+		t.Fatal("real history lacks Workflow start or Activity trace header")
 	}
 	// In the source-pinned external ACP gate, run the independently built
 	// Decision acceptance driver while this exact recovered business Turn
