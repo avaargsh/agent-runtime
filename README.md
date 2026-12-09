@@ -129,31 +129,35 @@ Optional ledger check, using the same `DATABASE_URL`:
 psql "$DATABASE_URL" -c "SELECT version FROM runtime_schema_migrations ORDER BY version;"
 ```
 
-### Start one sample Run
+### Check that an unregistered Run is rejected
 
-`cmd/starter` is the sample entrypoint. In another terminal, from the same checkout:
+Use only the isolated development database above. With no `RUN_ID` override,
+the sample prints a fresh `run_id` and `workflow_id` (prefix `agent-run/v1/`) before submitting to
+Temporal. The sample does not register the Run or authorize any work.
 
 ```sh
 export GOTOOLCHAIN=local
 export TEMPORAL_ADDRESS=127.0.0.1:7233
+unset RUN_ID
 go run ./cmd/starter
 ```
 
-It starts Workflow `Run` as `agent-run/v1/demo-run-1` on task queue `agent-runtime-v1` and waits. The Worker resolves a persisted Run before breaker checks or any Decision HTTP call. `demo-run-1` is not a UUID, so resolution fails and the plugin URL is not called. The Workflow retries the activity twice (`MaximumAttempts: 2`). Both attempts return the same error. The starter exits 1. The stable text is:
-
-```text
-resolve persisted Runtime Run identity: invalid StartRun request: malformed Run ID
-```
-
-Data-protection adapters are also unset, so a Run that passed identity checks would still fail closed inside `Invoke` before model egress. Reaching `FAILED` here does not show that a Decision completed.
-
-### Verify the terminal state
+Copy the printed `workflow_id` into the following command. On a fresh
+database, the expected result is status `FAILED` with
+`Runtime Run identity not found` after the activity retry policy
+(`MaximumAttempts: 2`). No Decision HTTP call is expected.
 
 ```sh
-temporal workflow describe --address 127.0.0.1:7233 --workflow-id agent-run/v1/demo-run-1
+temporal workflow describe --address 127.0.0.1:7233 --workflow-id '<printed workflow_id>'
 ```
 
-Observed result: Workflow ID `agent-run/v1/demo-run-1`, type `Run`, status `FAILED`, failure text containing `malformed Run ID`. That is the terminal state of this sample.
+A malformed override supplied by `-run-id` or `RUN_ID` instead fails in
+the starter before contacting Temporal. A valid UUID is not authorization;
+it must already have a persisted identity with matching tenant and Agent
+bindings. Even a registered Run cannot reach model egress with the stock
+Worker's data-protection adapters unset. For real execution, use the
+authenticated control-plane flow and a configured Worker. Do not insert a
+Run directly to make this wiring check pass.
 
 ### Stop and clean up
 

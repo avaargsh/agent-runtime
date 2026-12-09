@@ -1,6 +1,6 @@
 # Go Temporal / Python Decision Spike
 
-Historical notes. The current local path is the [Local quickstart](../../README.md#local-quickstart). The steps below expected `Accepted: hello` from an external Python plugin and a Worker that did not require PostgreSQL. `cmd/starter` against the current Worker ends in Temporal status `FAILED` (`malformed Run ID`) and does not call that plugin.
+Historical notes. The current local path is the [Local quickstart](../../README.md#local-quickstart). The steps below expected `Accepted: hello` from an external Python plugin and a Worker that did not require PostgreSQL. The current sample uses a valid UUID but does not register the Run. The quickstart tests rejection, not a successful Decision.
 
 Go 1.26 and Temporal Go SDK v1.50.0 pinned in go.mod. This is a smoke-test only: no DB, production API, authenticated plugin transport, privileged tools, model, approval, or durable invocation ledger.
 
@@ -8,7 +8,7 @@ Go 1.26 and Temporal Go SDK v1.50.0 pinned in go.mod. This is a smoke-test only:
 2. From agent-decision branch `feature/temporal-plugin-spike`, run `python -m decision_plugin.server`.
 3. Run `go mod tidy && go test ./...` (needs network-accessible Go module cache and Go 1.26).
 4. Run `DECISION_PLUGIN_URL=http://127.0.0.1:8081/api/v1/decision-turns go run ./cmd/worker`.
-5. Run `go run ./cmd/starter`. Expected: `Accepted: hello`.
+5. Run `go run ./cmd/starter`. The starter generates a UUID Run ID, prints `run_id` and `workflow_id`, and accepts an override from `-run-id` or `RUN_ID`. A value the Worker Run identity parser rejects fails before Temporal is contacted. Expected result text: `Accepted: hello`.
 
 The canonical Workflow ID mapping is centralized in `internal/workflows/identity.go`:
 

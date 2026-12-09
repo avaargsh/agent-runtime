@@ -21,7 +21,7 @@ func TestReadmeLocalQuickstartMatchesCode(t *testing.T) {
 	startupTest := mustRead(t, filepath.Join(root, "cmd/worker/startup_test.go"))
 	clientSrc := mustRead(t, filepath.Join(root, "internal/decision/client.go"))
 	identitySrc := mustRead(t, filepath.Join(root, "internal/store/postgres/run_identity.go"))
-	requestSrc := mustRead(t, filepath.Join(root, "internal/run/service.go"))
+	runIdentitySrc := mustRead(t, filepath.Join(root, "internal/run/identity.go"))
 	workflowSrc := mustRead(t, filepath.Join(root, "internal/workflows/run.go"))
 	workflowIDSrc := mustRead(t, filepath.Join(root, "internal/workflows/identity.go"))
 	ci := mustRead(t, filepath.Join(root, ".github/workflows/go-tests.yml"))
@@ -38,7 +38,7 @@ func TestReadmeLocalQuickstartMatchesCode(t *testing.T) {
 		"Do not drop the database",
 		"sudo pg_ctlcluster 17 main stop",
 		"temporal server start-dev",
-		"temporal workflow describe --address 127.0.0.1:7233 --workflow-id agent-run/v1/demo-run-1",
+		"temporal workflow describe --address 127.0.0.1:7233 --workflow-id '<printed workflow_id>'",
 	} {
 		if !strings.Contains(prose, phrase) {
 			t.Fatalf("local quickstart missing %q", phrase)
@@ -58,11 +58,12 @@ func TestReadmeLocalQuickstartMatchesCode(t *testing.T) {
 		"Decision data protection adapters are not configured": workerMain,
 		"RUNTIME_OTLP_GRPC_ENDPOINT":                           workerMain,
 		"RUNTIME_OTLP_BEARER_TOKEN":                            workerMain,
-		"demo-run-1":                                           starterMain,
+		"workflow_id":                                          starterMain,
+		"RUN_ID":                                               starterMain,
+		"-run-id":                                              starterMain,
 		"http://127.0.0.1:8081/v1/decision-turns":              startupTest,
 		"plaintext decision endpoint must be loopback":         clientSrc,
-		"malformed Run ID":                                     identitySrc,
-		"invalid StartRun request":                             requestSrc,
+		"Runtime Run identity not found":                       runIdentitySrc,
 		"MaximumAttempts: 2":                                   workflowSrc,
 		"agent-runtime-v1":                                     workflowSrc,
 		"agent-run/v1/":                                        workflowIDSrc,
@@ -75,6 +76,9 @@ func TestReadmeLocalQuickstartMatchesCode(t *testing.T) {
 		if !strings.Contains(source, phrase) {
 			t.Fatalf("source no longer contains quickstart phrase %q", phrase)
 		}
+	}
+	if !strings.Contains(identitySrc, "run.ErrRunNotFound") || !strings.Contains(starterMain, "uuid.NewString()") {
+		t.Fatal("quickstart requires a generated UUID and a persisted identity check")
 	}
 	if !strings.Contains(workerMain, "store.Migrate(") {
 		t.Fatal("worker no longer applies migrations during startup")
