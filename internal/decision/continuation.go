@@ -80,6 +80,7 @@ func (c *ContinuationClient) Verify(ctx context.Context, expected run.DecisionAu
 	if err != nil {
 		return empty, ErrContinuationUnavailable
 	}
+	injectDecisionTraceContext(ctx, req.Header)
 	res, err := c.http.Do(req)
 	if err != nil {
 		return empty, ErrContinuationUnavailable

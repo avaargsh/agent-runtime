@@ -1,0 +1,81 @@
+name: Runtime real Collector lab (test-only)
+on:
+  pull_request:
+    paths: ['internal/tracecontext/**', 'deployments/collector-lab.yaml', 'scripts/verify_collector_lab.py', 'scripts/verify_collector_restart.py', 'scripts/test_verify_collector_restart.py', '.github/workflows/runtime-collector-lab.yml', 'go.mod', 'go.sum']
+  push:
+    branches: ['main', 'feature/**']
+    paths: ['internal/tracecontext/**', 'deployments/collector-lab.yaml', 'scripts/verify_collector_lab.py', 'scripts/verify_collector_restart.py', 'scripts/test_verify_collector_restart.py', '.github/workflows/runtime-collector-lab.yml', 'go.mod', 'go.sum']
+permissions:
+  contents: read
+env:
+  GOTOOLCHAIN: local
+jobs:
+  collector:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.11'
+      - name: Assert toolchain and module lock
+        run: |
+          test "$(go env GOVERSION)" = "go1.26.11"
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: Verify restart evidence checker offline
+        run: python3 -m unittest discover -s scripts -p test_verify_collector_restart.py
+      - name: Start isolated real Collector
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/runtime-collector-lab"
+          mkdir -p "$lab/tls" "$lab/out"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
+            -keyout "$lab/tls/key.pem" -out "$lab/tls/cert.pem"
+          chmod 600 "$lab/tls/key.pem"
+          docker run --detach --name runtime-collector-lab --network host \
+            --user "$(id -u):$(id -g)" --cap-drop ALL \
+            --security-opt no-new-privileges --read-only \
+            --volume "$PWD/deployments/collector-lab.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+            --volume "$lab/tls:/lab/tls:ro" --volume "$lab/out:/lab/out:rw" \
+            otel/opentelemetry-collector-contrib:0.120.0 \
+            --config=/etc/otelcol-contrib/config.yaml
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:13133/ >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs runtime-collector-lab
+          exit 1
+      - name: Real TLS OTLP positive and negative delivery
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/runtime-collector-lab"
+          RUNTIME_COLLECTOR_LAB_ENDPOINT=127.0.0.1:4317 \
+          RUNTIME_COLLECTOR_LAB_CA="$lab/tls/cert.pem" \
+          go test -race -count=1 -v -run '^TestRuntimeRealCollectorLab$' ./internal/tracecontext | tee "$lab/test.log"
+          docker stop runtime-collector-lab
+          python3 scripts/verify_collector_lab.py "$lab/out/traces.jsonl" "$lab/test.log"
+      - name: Restart Collector without replacing Runtime provider
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/runtime-collector-lab"
+          docker start runtime-collector-lab
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:13133/ >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:13133/ >/dev/null
+          RUNTIME_COLLECTOR_RESTART_LAB=isolated-ci \
+          RUNTIME_COLLECTOR_LAB_ENDPOINT=127.0.0.1:4317 \
+          RUNTIME_COLLECTOR_LAB_CA="$lab/tls/cert.pem" \
+          RUNTIME_COLLECTOR_LAB_OUTPUT="$lab/out/traces.jsonl" \
+          go test -race -count=1 -v -run '^TestRuntimeCollectorRestartLab$' ./internal/tracecontext | tee "$lab/restart.log"
+          docker stop runtime-collector-lab
+          python3 scripts/verify_collector_restart.py "$lab/out/traces.jsonl" "$lab/restart.log"
+      - name: Collector logs and cleanup
+        if: always()
+        run: |
+          docker logs runtime-collector-lab || true
+          docker rm -f runtime-collector-lab || true
+          rm -rf "$RUNNER_TEMP/runtime-collector-lab"

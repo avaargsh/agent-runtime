@@ -1,0 +1,27 @@
+# Disposable CI only. Synthetic spans; do not mount in production.
+extensions:
+  bearertokenauth:
+    token: "test-only-runtime-token-0123456789abcdef"
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+        tls:
+          cert_file: /lab/tls/cert.pem
+          key_file: /lab/tls/key.pem
+        auth:
+          authenticator: bearertokenauth
+exporters:
+  file:
+    path: /lab/out/traces.jsonl
+    format: json
+    flush_interval: 100ms
+service:
+  extensions: [bearertokenauth, health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [file]
