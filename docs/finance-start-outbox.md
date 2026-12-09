@@ -25,6 +25,54 @@ This candidate preserves Coding migrations 17–22 and appends Finance at
 lineage, not for databases that installed Finance as draft version 17.
 Do not rewrite an existing migration ledger to combine lineages.
 
+### Preflight and rollback for the v23 candidate
+
+1. Confirm the database is on the main/Coding lineage (main at v16 or
+   Coding at v22). If it installed Finance as draft v17, stop and prepare a
+   separate migration on a backup clone. Do not renumber or delete ledger
+   entries. Rehearse on a restored copy and check the backup is recoverable.
+2. Pause new finance admissions and drain in-flight finance starts before
+   the migration window. The read-only preflight below reports legacy
+   finance events that the migration cannot safely reclassify. Run it in
+   the Runtime schema using an authorized read-only connection. A nonzero
+   count means stop and reconcile the original Workflow ID against Temporal.
+   A zero count is not a substitute for quiescing writers or for the locked
+   migration check.
+
+```sql
+BEGIN READ ONLY;
+SELECT max(version) AS schema_version,
+       to_regclass('runtime_coding_checkpoints') IS NOT NULL AS coding_table_present
+FROM runtime_schema_migrations;
+
+SELECT count(*) AS unresolved_legacy_finance_starts
+FROM runtime_outbox AS o
+JOIN runs AS r ON r.run_id = o.aggregate_id AND r.tenant_id = o.tenant_id
+WHERE o.event_type = 'RUN_START_REQUESTED'
+  AND o.delivered_at IS NULL
+  AND r.run_intent_id IS NOT NULL
+  AND r.input->>'schema' = 'data-agent.finance-query.v1'
+  AND (o.attempts <> 0 OR o.lease_owner IS NOT NULL);
+COMMIT;
+```
+
+3. Apply and verify v23. Keep admissions paused until the separately
+   approved finance consumer is healthy and can claim only the finance
+   profile. Old writers are routed by the database trigger; old consumers
+   do not drain the finance queue.
+4. If rolling back to old binaries, pause finance admissions first. Keep the
+   authorized finance consumer available for already queued starts or retain
+   those starts for reconciliation before retiring it. Do not downgrade the
+   schema, relabel the events, or retry an uncertain start as new work.
+
+An isolated PostgreSQL 17.12 rehearsal at Runtime `a3beb11` verified
+v16 → v23 and an idempotent reapply, rollback on an already-attempted
+finance start, and rejection of the draft Finance-v17 lineage without
+changing its data. With 4 old and 4 finance claim processes, each profile
+claimed 24 distinct events; both cross-profile lease release attempts
+were refused. This exercised migration and claim behavior, not a production
+rollout or a real business query.
+
 ## Consumers
 
 Use `ClaimFinanceRuntimeStart`, `ReleaseFinanceRuntimeStart`, and
