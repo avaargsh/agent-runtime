@@ -10,6 +10,22 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var ErrDecisionAuthorityDBRoleNotReadOnly = errors.New("Decision authority database role is not least-privilege read-only")
+
+// VerifyDecisionAuthorityReadOnlyRole requires a pinned schema and SELECT-only
+// access to the seven relations that supply the committed invocation evidence.
+// A read-only transaction default does not remove the underlying write ACLs.
+func (s *Store) VerifyDecisionAuthorityReadOnlyRole(ctx context.Context) error {
+	if !s.verifyAuthorityReadOnlyRole(ctx, []string{
+		"runs", "runtime_run_principal_snapshots", "runtime_run_attempts",
+		"runtime_current_attempts", "runtime_decision_turns", "runtime_circuit_breakers",
+		"runtime_decision_checkpoints",
+	}) {
+		return ErrDecisionAuthorityDBRoleNotReadOnly
+	}
+	return nil
+}
+
 // GetDecisionAuthority independently checks the committed first business
 // checkpoint, canonical Attempt/Turn, accepted principal and current Run
 // breaker in one statement. No caller supplied context or raw input leaves

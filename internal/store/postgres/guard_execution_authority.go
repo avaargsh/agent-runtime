@@ -107,11 +107,23 @@ var ErrGuardAuthorityDBRoleNotReadOnly = errors.New("Guard authority database ro
 // membership. default_transaction_read_only is defense in depth, not the
 // authorization boundary.
 func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) error {
-	if s == nil || s.pool == nil || ctx == nil {
+	if !s.verifyAuthorityReadOnlyRole(ctx, []string{
+		"runs", "runtime_run_principal_snapshots", "runtime_run_attempts",
+		"runtime_current_attempts", "runtime_decision_turns", "runtime_circuit_breakers",
+	}) {
 		return ErrGuardAuthorityDBRoleNotReadOnly
 	}
+	return nil
+}
+
+// Both dedicated authority listeners use the same schema and role checks;
+// only their exact required relation sets differ.
+func (s *Store) verifyAuthorityReadOnlyRole(ctx context.Context, required []string) bool {
+	if s == nil || s.pool == nil || ctx == nil || len(required) == 0 {
+		return false
+	}
 	if _, _, _, _, err := s.harnessRelations(); err != nil {
-		return ErrGuardAuthorityDBRoleNotReadOnly
+		return false
 	}
 	schema := s.pool.Config().ConnConfig.RuntimeParams["search_path"]
 	if schema == "" {
@@ -120,13 +132,7 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 	var valid bool
 	err := s.pool.QueryRow(ctx, `
 		WITH required(relname) AS (
-			VALUES
-				('runs'),
-				('runtime_run_principal_snapshots'),
-				('runtime_run_attempts'),
-				('runtime_current_attempts'),
-				('runtime_decision_turns'),
-				('runtime_circuit_breakers')
+			SELECT unnest($2::text[])
 		),
 		persistent_tables AS (
 			SELECT c.relname
@@ -153,8 +159,8 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 				WHERE granted_role.rolname<>current_user
 				  AND pg_has_role(current_user,granted_role.rolname,'MEMBER')
 			)
-			AND (SELECT count(*) FROM persistent_tables)=6
-			AND count(*)=6
+			AND (SELECT count(*) FROM persistent_tables)=cardinality($2::text[])
+			AND count(*)=cardinality($2::text[])
 			AND bool_and(
 				has_table_privilege(current_user,format('%I.%I',$1,relname),'SELECT')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'INSERT')
@@ -163,11 +169,10 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'TRUNCATE')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'REFERENCES')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'TRIGGER')
+				-- Table-level ACL checks alone do not detect column grants.
+				AND NOT has_any_column_privilege(current_user,format('%I.%I',$1,relname),'INSERT,UPDATE,REFERENCES')
 			)
 		FROM required
-	`, schema).Scan(&valid)
-	if err != nil || !valid {
-		return ErrGuardAuthorityDBRoleNotReadOnly
-	}
-	return nil
+	`, schema, required).Scan(&valid)
+	return err == nil && valid
 }

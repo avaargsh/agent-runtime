@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -48,6 +49,12 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return errors.New("invalid Runtime Decision database configuration")
 	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	if cfg.ConnConfig.RuntimeParams["search_path"] == "" {
+		cfg.ConnConfig.RuntimeParams["search_path"] = "public"
+	}
 	cfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
 	cfg.MaxConns = 8
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -61,7 +68,14 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return errors.New("Runtime Decision database unavailable")
 	}
-	handler, err := acphttp.NewDecisionAuthorityHandler(postgres.New(pool), peer, tenant)
+	store := postgres.New(pool)
+	verifyCtx, cancelVerify := context.WithTimeout(ctx, 5*time.Second)
+	err = store.VerifyDecisionAuthorityReadOnlyRole(verifyCtx)
+	cancelVerify()
+	if err != nil {
+		return fmt.Errorf("verify Decision authority database role: %w", err)
+	}
+	handler, err := acphttp.NewDecisionAuthorityHandler(store, peer, tenant)
 	if err != nil {
 		return err
 	}
@@ -93,6 +107,6 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	if err := serve(ctx); err != nil {
-		log.Fatal("Runtime Decision authority service stopped")
+		log.Fatalf("Runtime Decision authority service stopped: %v", err)
 	}
 }

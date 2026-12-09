@@ -66,6 +66,33 @@ jobs:
       - name: Real Temporal Server + Worker restart, durable Workflow ID and PostgreSQL fencing
         run: go test -race -count=1 -v -run '^(TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity|TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart|TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow|TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK)$' ./internal/store/postgres
 
+      - name: Real Temporal incident candidate denied after lost start ACK
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/incident-candidate-temporal.log"
+          go test -race -count=1 -v -run '^TestIncidentEvidenceCandidateTemporalDenialAfterLostACK$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestIncidentEvidenceCandidateTemporalDenialAfterLostACK ' "$log"
+          grep -Fq 'INCIDENT_CANDIDATE_DENIAL_PASS: starts=1 delivered=1 attempts=0 turns=0 checkpoints=0' "$log"
+
+      - name: Real Temporal finance validation history and inspect-only recovery
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestFinanceTemporalStartValidation$' ./internal/store/postgres | tee "${RUNNER_TEMP}/finance-history.log"
+          for phase in lost_start_ack before_outbox_ack_commit after_outbox_ack_commit wrong_workflow wrong_queue wrong_payload missing_history; do
+            grep -Fq -- "--- PASS: TestFinanceTemporalStartValidation/$phase " "${RUNNER_TEMP}/finance-history.log"
+          done
+          grep -Fq 'FINANCE_TEMPORAL_START_RECOVERY_PASS:' "${RUNNER_TEMP}/finance-history.log"
+          grep -Fq 'FINANCE_REAL_OUTBOX_ACK_RECOVERY_PASS: initially_committed=false starts=1 delivered=1' "${RUNNER_TEMP}/finance-history.log"
+          grep -Fq 'FINANCE_REAL_OUTBOX_ACK_RECOVERY_PASS: initially_committed=true starts=1 delivered=1' "${RUNNER_TEMP}/finance-history.log"
+
+      - name: Require authenticated finance admission and real start recovery
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/finance-authenticated-start.log"
+          go test -race -count=1 -v -run '^TestAuthenticatedACPFinanceStartRecovery$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestAuthenticatedACPFinanceStartRecovery ' "$log"
+          grep -Fq 'FINANCE_AUTHENTICATED_START_RECOVERY_PASS: starts=1 delivered=1 attempts=1 turns=1 checkpoints=0' "$log"
+
       - name: Real Worker SIGKILL after business checkpoint commit and before ACK
         run: |
           set -euo pipefail
