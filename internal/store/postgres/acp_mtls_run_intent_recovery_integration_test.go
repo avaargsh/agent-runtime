@@ -287,9 +287,22 @@ func assertAuthenticatedACPRecovery(t *testing.T, finance, dispatch bool) {
 		if !errors.Is(err, startdispatch.ErrUnverifiedStart) || !first.Found || first.Delivered || first.RunID != accepted.RunID || lost.calls != 1 {
 			t.Fatalf("authenticated Run lost ACK mismatch: %+v %v starts=%d", first, err, lost.calls)
 		}
-		time.Sleep(20 * time.Millisecond)
+		// Observe the original server-assigned execution independently of the
+		// dispatcher, then wait on the database clock for retry eligibility.
+		desc, err := server.Client().DescribeWorkflowExecution(ctx, accepted.WorkflowID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := desc.GetWorkflowExecutionInfo().GetExecution()
+		if original.GetWorkflowId() != accepted.WorkflowID || original.GetRunId() == "" {
+			t.Fatal("missing original authenticated Workflow execution")
+		}
+		if _, err := restartedPool.Exec(ctx, `SELECT pg_sleep_until(available_at) FROM runtime_outbox
+			WHERE aggregate_id=$1::uuid AND event_type=$2 AND delivered_at IS NULL`, accepted.RunID, eventType); err != nil {
+			t.Fatal(err)
+		}
 		second, err := startdispatch.DispatchFinanceOnce(ctx, postgres.New(restartedPool), verifier, "recovery", time.Minute, time.Millisecond)
-		if err != nil || !second.Delivered || second.RunID != accepted.RunID || second.ExecutionID == "" ||
+		if err != nil || !second.Delivered || second.RunID != accepted.RunID || second.ExecutionID != original.GetRunId() ||
 			second.AttemptID == "" || second.TurnID == "" || lost.calls != 1 {
 			t.Fatalf("authenticated Run recovery mismatch: %+v %v starts=%d", second, err, lost.calls)
 		}
