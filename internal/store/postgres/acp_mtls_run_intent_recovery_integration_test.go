@@ -36,6 +36,18 @@ const recoveryACPWorkloadID = "spiffe://agent.example/ns/control/sa/agent-contro
 // This proves a Runtime process/client-pool restart against a persistent DB.
 // It does not simulate a PostgreSQL server restart or a deployed ACP service.
 func TestAuthenticatedACPRecoversSameRunAfterRuntimeHandlerAndPoolRestart(t *testing.T) {
+	assertAuthenticatedACPRecovery(t, false)
+}
+
+// A finance-profile admission must use the same authenticated boundary and
+// recover the same durable identity without leaking into the legacy queue.
+// The input is a routing fixture, not a valid business query or Guard permit.
+func TestAuthenticatedACPFinanceAdmissionRecoversSameRun(t *testing.T) {
+	assertAuthenticatedACPRecovery(t, true)
+}
+
+func assertAuthenticatedACPRecovery(t *testing.T, finance bool) {
+	t.Helper()
 	pool, _ := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -86,6 +98,11 @@ func TestAuthenticatedACPRecoversSameRunAfterRuntimeHandlerAndPoolRestart(t *tes
 	}
 
 	command := testIntent()
+	eventType := "RUN_START_REQUESTED"
+	if finance {
+		command.Input = []byte(`{"schema":"data-agent.finance-query.v1"}`)
+		eventType = "RUN_START_REQUESTED_FINANCE_V1"
+	}
 	principal := trustedSnapshot()
 	principal.IssuerSPIFFEID = recoveryACPWorkloadID
 	envelope, err := json.Marshal(struct {
@@ -208,18 +225,30 @@ func TestAuthenticatedACPRecoversSameRunAfterRuntimeHandlerAndPoolRestart(t *tes
 		t.Fatalf("post-restart replay minted or changed identity: %+v", replayed)
 	}
 
-	var runs, outbox, principals int
+	var runs, outbox, principals, allOutbox, attempts int
 	if err := restartedPool.QueryRow(ctx, `
 		SELECT
 			(SELECT count(*) FROM runs WHERE run_intent_id=$1::uuid),
-			(SELECT count(*) FROM runtime_outbox WHERE aggregate_id=$2::uuid AND event_type='RUN_START_REQUESTED'),
-			(SELECT count(*) FROM runtime_run_principal_snapshots WHERE run_id=$2::uuid)
-	`, command.RunIntentID, accepted.RunID).Scan(&runs, &outbox, &principals); err != nil {
+			(SELECT count(*) FROM runtime_outbox WHERE aggregate_id=$2::uuid AND event_type=$3 AND delivered_at IS NULL),
+			(SELECT count(*) FROM runtime_run_principal_snapshots WHERE run_id=$2::uuid),
+			(SELECT count(*) FROM runtime_outbox WHERE aggregate_id=$2::uuid),
+			(SELECT count(*) FROM runtime_run_attempts WHERE run_id=$2::uuid)
+	`, command.RunIntentID, accepted.RunID, eventType).Scan(&runs, &outbox, &principals, &allOutbox, &attempts); err != nil {
 		t.Fatal(err)
 	}
-	if runs != 1 || outbox != 1 || principals != 1 {
-		t.Fatalf("restart/replay duplicated or partially persisted authority: runs=%d outbox=%d principals=%d",
-			runs, outbox, principals)
+	if runs != 1 || outbox != 1 || principals != 1 || allOutbox != 1 || attempts != 0 {
+		t.Fatalf("restart/replay changed admission state: runs=%d profile_outbox=%d principals=%d all_outbox=%d attempts=%d",
+			runs, outbox, principals, allOutbox, attempts)
+	}
+	persisted, err := postgres.New(restartedPool).GetRunPrincipalSnapshot(ctx, command.TenantID, accepted.RunID)
+	if err != nil || persisted.Validate() != nil || persisted.ProjectID != principal.ProjectID ||
+		persisted.SubjectID != principal.SubjectID || persisted.ActorID != principal.ActorID ||
+		persisted.PolicyRevision != principal.PolicyRevision || persisted.ConfigDigest != principal.ConfigDigest ||
+		persisted.IssuerSPIFFEID != principal.IssuerSPIFFEID {
+		t.Fatalf("restart changed immutable principal binding: %v", err)
+	}
+	if finance {
+		t.Log("FINANCE_AUTHENTICATED_ADMISSION_PASS: one Run, one finance Outbox, one principal, zero attempts")
 	}
 
 	_ = caCert // keep the parsed root explicit in this test's trust setup.
