@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
@@ -20,7 +21,8 @@ const (
 // isolated, caller-provisioned validation namespace. The SDK client is trusted
 // configuration; this adapter does not attest the namespace or its credentials.
 type DisposableFinanceStart struct {
-	client client.Client
+	client      client.Client
+	preparation bool
 }
 
 var _ VerifiedFinanceStart = (*DisposableFinanceStart)(nil)
@@ -30,6 +32,31 @@ func NewDisposableFinanceStart(c client.Client) (*DisposableFinanceStart, error)
 		return nil, ErrInvalidConfig
 	}
 	return &DisposableFinanceStart{client: c}, nil
+}
+
+// NewDisposableFinancePreparationStart explicitly selects the isolated
+// read-only preparation workflow. Existing validation-only histories cannot
+// be adopted by this profile. Neither constructor enables business execution.
+func NewDisposableFinancePreparationStart(c client.Client) (*DisposableFinanceStart, error) {
+	v, err := NewDisposableFinanceStart(c)
+	if err != nil {
+		return nil, err
+	}
+	v.preparation = true
+	return v, nil
+}
+
+func (v *DisposableFinanceStart) profile() startProfile {
+	if !v.preparation {
+		return financeValidationProfile()
+	}
+	return startProfile{
+		name: run.FinancePreparationWorkflow, queue: run.FinancePreparationQueue,
+		argument: func(p ProbeInput) any {
+			return run.AcceptedDecisionRef{TenantID: p.TenantID, RunID: p.RunID, WorkflowID: p.WorkflowID,
+				RunIntentID: p.RunIntentID, RequestDigest: p.RequestDigest}
+		},
+	}
 }
 
 func financeValidationProfile() startProfile {
@@ -54,7 +81,7 @@ func (v *DisposableFinanceStart) Start(ctx context.Context, l postgres.RuntimeSt
 	if l.Attempt != 1 || input.validate() != nil {
 		return "", ErrExecutionConflict
 	}
-	profile := financeValidationProfile()
+	profile := v.profile()
 	execution, err := v.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:                                       input.WorkflowID,
 		TaskQueue:                                profile.queue,
@@ -82,5 +109,5 @@ func (v *DisposableFinanceStart) Inspect(ctx context.Context, l postgres.Runtime
 	if l.Attempt < 2 || l.Attempt > 5 || input.validate() != nil {
 		return "", ErrExecutionConflict
 	}
-	return verifyStart(ctx, v.client, input, "", financeValidationProfile())
+	return verifyStart(ctx, v.client, input, "", v.profile())
 }

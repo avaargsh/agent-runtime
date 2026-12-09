@@ -93,6 +93,14 @@ jobs:
           grep -Fq -- '--- PASS: TestAuthenticatedACPFinanceStartRecovery ' "$log"
           grep -Fq 'FINANCE_AUTHENTICATED_START_RECOVERY_PASS: starts=1 delivered=1 attempts=1 turns=1 checkpoints=0' "$log"
 
+      - name: Real finance preparation Worker waits for durable start ACK
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/finance-preparation-worker.log"
+          go test -race -count=1 -v -run '^TestFinancePreparationRealWorkerAfterACK$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestFinancePreparationRealWorkerAfterACK ' "$log"
+          grep -Fq 'FINANCE_REAL_PREPARATION_PASS: starts=1 delivered=1 attempts=1 turns=1 checkpoints=0 read_retry=true' "$log"
+
       - name: Real Worker SIGKILL after business checkpoint commit and before ACK
         run: |
           set -euo pipefail
