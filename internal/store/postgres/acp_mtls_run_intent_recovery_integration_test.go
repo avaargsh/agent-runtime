@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"math/big"
@@ -15,14 +16,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/avaargsh/agent-runtime/internal/acphttp"
 	"github.com/avaargsh/agent-runtime/internal/run"
+	"github.com/avaargsh/agent-runtime/internal/startdispatch"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.temporal.io/sdk/testsuite"
 )
 
 const recoveryACPWorkloadID = "spiffe://agent.example/ns/control/sa/agent-control-panel"
@@ -36,20 +40,33 @@ const recoveryACPWorkloadID = "spiffe://agent.example/ns/control/sa/agent-contro
 // This proves a Runtime process/client-pool restart against a persistent DB.
 // It does not simulate a PostgreSQL server restart or a deployed ACP service.
 func TestAuthenticatedACPRecoversSameRunAfterRuntimeHandlerAndPoolRestart(t *testing.T) {
-	assertAuthenticatedACPRecovery(t, false)
+	assertAuthenticatedACPRecovery(t, false, false)
 }
 
 // A finance-profile admission must use the same authenticated boundary and
 // recover the same durable identity without leaking into the legacy queue.
 // The input is a routing fixture, not a valid business query or Guard permit.
 func TestAuthenticatedACPFinanceAdmissionRecoversSameRun(t *testing.T) {
-	assertAuthenticatedACPRecovery(t, true)
+	assertAuthenticatedACPRecovery(t, true, false)
 }
 
-func assertAuthenticatedACPRecovery(t *testing.T, finance bool) {
+// TestAuthenticatedACPFinanceStartRecovery follows the exact admitted Run into
+// real Temporal history. No finance Worker or business Activity is registered.
+func TestAuthenticatedACPFinanceStartRecovery(t *testing.T) {
+	if os.Getenv("RUNTIME_TEMPORAL_INTEGRATION") != "1" {
+		t.Skip("real Temporal CLI dev-server CI only")
+	}
+	assertAuthenticatedACPRecovery(t, true, true)
+}
+
+func assertAuthenticatedACPRecovery(t *testing.T, finance, dispatch bool) {
 	t.Helper()
 	pool, _ := newTestStore(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	timeout := 30 * time.Second
+	if dispatch {
+		timeout = 3 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	caCert, caPool, serverCert, clientCert := recoveryMTLSCertificates(t, nil, []string{recoveryACPWorkloadID})
@@ -249,6 +266,51 @@ func assertAuthenticatedACPRecovery(t *testing.T, finance bool) {
 	}
 	if finance {
 		t.Log("FINANCE_AUTHENTICATED_ADMISSION_PASS: one Run, one finance Outbox, one principal, zero attempts")
+	}
+
+	if dispatch {
+		store := postgres.New(restartedPool)
+		server, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
+			CachedDownload: testsuite.CachedDownload{Version: "v1.10.0"},
+			LogLevel:       "error",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Stop()
+		lost := &lostStartACK{Client: server.Client()}
+		verifier, err := startdispatch.NewDisposableFinanceStart(lost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, err := startdispatch.DispatchFinanceOnce(ctx, store, verifier, "first", time.Minute, time.Millisecond)
+		if !errors.Is(err, startdispatch.ErrUnverifiedStart) || !first.Found || first.Delivered || first.RunID != accepted.RunID || lost.calls != 1 {
+			t.Fatalf("authenticated Run lost ACK mismatch: %+v %v starts=%d", first, err, lost.calls)
+		}
+		time.Sleep(20 * time.Millisecond)
+		second, err := startdispatch.DispatchFinanceOnce(ctx, postgres.New(restartedPool), verifier, "recovery", time.Minute, time.Millisecond)
+		if err != nil || !second.Delivered || second.RunID != accepted.RunID || second.ExecutionID == "" ||
+			second.AttemptID == "" || second.TurnID == "" || lost.calls != 1 {
+			t.Fatalf("authenticated Run recovery mismatch: %+v %v starts=%d", second, err, lost.calls)
+		}
+		var status, execution, attempt, turn string
+		var delivered, checkpoints, runCount, attemptCount, turnCount int
+		err = restartedPool.QueryRow(ctx, `SELECT r.status, a.temporal_execution_id::text, a.run_attempt_id::text, d.turn_id::text,
+			(SELECT count(delivered_at) FROM runtime_outbox),
+			(SELECT count(*) FROM runtime_decision_checkpoints),
+			(SELECT count(*) FROM runs),
+			(SELECT count(*) FROM runtime_run_attempts),
+			(SELECT count(*) FROM runtime_decision_turns)
+			FROM runs r JOIN runtime_run_attempts a ON a.run_id=r.run_id
+			JOIN runtime_decision_turns d ON d.run_attempt_id=a.run_attempt_id
+			WHERE r.run_id=$1::uuid AND r.tenant_id=$2`, accepted.RunID, command.TenantID).
+			Scan(&status, &execution, &attempt, &turn, &delivered, &checkpoints, &runCount, &attemptCount, &turnCount)
+		if err != nil || status != "QUEUED" || execution != second.ExecutionID || attempt != second.AttemptID || turn != second.TurnID ||
+			delivered != 1 || checkpoints != 0 || runCount != 1 || attemptCount != 1 || turnCount != 1 {
+			t.Fatalf("authenticated start durable state mismatch: %s %s/%s/%s delivered=%d checkpoints=%d rows=%d/%d/%d err=%v",
+				status, execution, attempt, turn, delivered, checkpoints, runCount, attemptCount, turnCount, err)
+		}
+		t.Log("FINANCE_AUTHENTICATED_START_RECOVERY_PASS: starts=1 delivered=1 attempts=1 turns=1 checkpoints=0")
 	}
 
 	_ = caCert // keep the parsed root explicit in this test's trust setup.
