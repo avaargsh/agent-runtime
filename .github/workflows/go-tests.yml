@@ -119,7 +119,7 @@ jobs:
           log="$RUNNER_TEMP/workspace-checkpoint-pg.log"
           go test -race -count=1 -v -run '^TestWorkspaceCheckpointPostgresWireRoundTrip$' ./internal/store/postgres | tee "$log"
           grep -Fq -- '--- PASS: TestWorkspaceCheckpointPostgresWireRoundTrip (' "$log"
-          for leaf in bytea_exact_reopen jsonb_text_not_canonical stale_observation_denied identical_replay conflicting_replay concurrent_replay update_denied delete_denied truncate_denied one_unchanged_record first_write_same first_write_conflict commit_failure_retry; do
+          for leaf in bytea_exact_reopen jsonb_text_not_canonical stale_observation_denied identical_replay conflicting_replay concurrent_replay update_denied delete_denied truncate_denied one_unchanged_record first_write_same first_write_conflict commit_failure_retry scope_current scope_stale_turn scope_mismatch scope_mismatch/tenant scope_mismatch/subject scope_mismatch/actor scope_mismatch/agent scope_mismatch/release scope_mismatch/session scope_mismatch/attempt scope_mismatch/policy scope_wrong_isolation scope_cancellation_wait; do
             grep -Fq -- "--- PASS: TestWorkspaceCheckpointPostgresWireRoundTrip/$leaf (" "$log"
           done
           if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointPostgresWireRoundTrip' "$log"; then

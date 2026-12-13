@@ -38,7 +38,14 @@ func (s *Store) GetTrustedGuardExecutionAuthority(
 	if err != nil {
 		return result, run.ErrRepositoryUnavailable
 	}
-	err = s.pool.QueryRow(ctx, fmt.Sprintf(`
+	return readGuardExecutionAuthority(ctx, s.pool, rel, tenantID, runID, turnID)
+}
+
+// readGuardExecutionAuthority shares the existing identity-only projection
+// with callers that already own a transaction. It acquires no locks itself.
+func readGuardExecutionAuthority(ctx context.Context, q checkpointQueryer, rel checkpointRelations, tenantID, runID, turnID string) (run.GuardExecutionAuthority, error) {
+	var result run.GuardExecutionAuthority
+	err := q.QueryRow(ctx, fmt.Sprintf(`
 		SELECT r.tenant_id, r.run_id::text, r.agent_id, r.agent_release_id,
 		       r.session_id, r.workflow_id, a.temporal_execution_id::text,
 		       a.run_attempt_id::text, t.turn_id::text, t.invocation_id::text,
