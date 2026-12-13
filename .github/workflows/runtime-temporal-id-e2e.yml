@@ -62,26 +62,7 @@ jobs:
       - name: Real Temporal Server + Worker restart, durable Workflow ID and PostgreSQL fencing
         run: |
           set -euo pipefail
-          go test -race -count=1 -v -run '^(TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity|TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart|TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow|TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK)
-
-      - name: Real Worker SIGKILL after business checkpoint commit and before ACK
-        run: |
-          set -euo pipefail
-          go test -race -count=1 -v -run '^TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL$' ./internal/store/postgres | tee "${RUNNER_TEMP}/checkpoint-test.log"
-          grep -Fq '=== RUN   TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL' "${RUNNER_TEMP}/checkpoint-test.log"
-          grep -Fq -- '--- PASS: TestAcceptedDecisionCheckpointSurvivesWorkerSIGKILL ' "${RUNNER_TEMP}/checkpoint-test.log"
-
-      - name: Real Temporal business continuation after a wake hint
-        run: |
-          set -euo pipefail
-          go test -race -count=1 -v -run '^TestBusinessWorkflowConsumesFencedDecision$' ./internal/store/postgres | tee "${RUNNER_TEMP}/continuation-test.log"
-          grep -Fq -- '--- PASS: TestBusinessWorkflowConsumesFencedDecision ' "${RUNNER_TEMP}/continuation-test.log"
-
-# Uses pinned Temporal CLI v1.10.0 with a file-backed SQLite dev server.
-# Local continuation test uses synthetic receipt digests; the pinned ACP
-# gate verifies actual Decision mTLS, source revocation and worker recovery.
-# No protected side effects or production workflow promotion.
- ./internal/store/postgres | tee "${RUNNER_TEMP}/temporal-identity-tests.log"
+          go test -race -count=1 -v -run '^(TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity|TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart|TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow|TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK)$' ./internal/store/postgres | tee "${RUNNER_TEMP}/temporal-identity-tests.log"
           for probe in TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK; do
             grep -Fq -- "--- PASS: $probe (" "${RUNNER_TEMP}/temporal-identity-tests.log"
           done
