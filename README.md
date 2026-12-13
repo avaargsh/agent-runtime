@@ -25,13 +25,13 @@ The Runtime does not implement a workflow engine or a generic Agent Framework.
 ## Go toolchain for local verification
 
 [`go.mod`](go.mod) declares Go 1.26.0 as the module minimum. The
-[Go test workflow](.github/workflows/go-tests.yml) pins and checks Go 1.26.11
-for repository verification. For comparable local checks, select Go 1.26.11
+[Go test workflow](.github/workflows/go-tests.yml) pins and checks Go 1.26.12
+for repository verification. For comparable local checks, select Go 1.26.12
 and run from a clean checkout:
 
 ```sh
 export GOTOOLCHAIN=local
-test "$(go env GOVERSION)" = "go1.26.11"
+test "$(go env GOVERSION)" = "go1.26.12"
 go mod verify
 go mod tidy
 git diff --exit-code -- go.mod go.sum
@@ -56,7 +56,7 @@ whose expected final response is not what the commands below produce.
 
 ### Prerequisites
 
-- Go toolchain pin from [`.github/workflows/go-tests.yml`](.github/workflows/go-tests.yml): `1.26.11`, with `GOTOOLCHAIN=local`. `go env GOVERSION` must print `go1.26.11`.
+- Go toolchain pin from [`.github/workflows/go-tests.yml`](.github/workflows/go-tests.yml): `1.26.12`, with `GOTOOLCHAIN=local`. `go env GOVERSION` must print `go1.26.12`.
 - Temporal CLI `v1.10.0`, the dev-server version pinned by `CachedDownload` in the PostgreSQL/Temporal integration tests. Verified install:
 
 ```sh
@@ -106,7 +106,7 @@ From the repository root:
 
 ```sh
 export GOTOOLCHAIN=local
-test "$(go env GOVERSION)" = "go1.26.11"
+test "$(go env GOVERSION)" = "go1.26.12"
 export DECISION_PLUGIN_URL=http://127.0.0.1:8081/v1/decision-turns
 export DATABASE_URL=postgres://agent_runtime:agent_runtime@127.0.0.1:5432/agent_runtime?sslmode=disable
 export TEMPORAL_ADDRESS=127.0.0.1:7233
