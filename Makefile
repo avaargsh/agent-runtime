@@ -9,7 +9,7 @@
 # go.sum. The plain `go mod tidy` command in the README can still rewrite
 # those files; that form stays outside `make lint`.
 #
-# GitHub Actions pins Go 1.26.11 with GOTOOLCHAIN=local. go.mod states the
+# GitHub Actions pins Go 1.26.12 with GOTOOLCHAIN=local. go.mod states the
 # minimum Go version (1.26.0). This Makefile uses only the installed
 # toolchain and does not download one.
 #
@@ -28,7 +28,7 @@ override BIN_DIR := bin
 
 help:
 	@echo "Targets (GOTOOLCHAIN=local; the installed Go only; no toolchain download):"
-	@echo "  go.mod requires Go 1.26.0 or newer. CI pins Go 1.26.11."
+	@echo "  go.mod requires Go 1.26.0 or newer. CI pins Go 1.26.12."
 	@echo "  make help   - list targets (default)"
 	@echo "  make lint   - gofmt -l cmd internal must be empty, go vet ./..., go mod verify, and go mod tidy -diff (does not rewrite go.mod or go.sum; no Temporal, no PostgreSQL)"
 	@echo "  make test   - go test -race -count=1 ./... (does not start Temporal or PostgreSQL; tests that need TEST_DATABASE_URL or other env vars skip; see README)"
@@ -37,7 +37,7 @@ help:
 
 require-go:
 	@if ! command -v go >/dev/null 2>&1; then \
-		printf '%s\n' "error: go is not installed or not on PATH. Install Go 1.26.0 or newer (CI pins Go 1.26.11). This Makefile sets GOTOOLCHAIN=local and does not download a toolchain." >&2; \
+		printf '%s\n' "error: go is not installed or not on PATH. Install Go 1.26.0 or newer (CI pins Go 1.26.12). This Makefile sets GOTOOLCHAIN=local and does not download a toolchain." >&2; \
 		exit 1; \
 	fi
 	@if ! command -v gofmt >/dev/null 2>&1; then \
@@ -69,7 +69,7 @@ require-go:
 		return 0; \
 	}; \
 	if ! version_at_least "$$have" "$$need"; then \
-		printf '%s\n' "error: local Go $$have is older than go.mod requires Go $$need. Install Go $$need or newer (CI pins Go 1.26.11). This Makefile sets GOTOOLCHAIN=local and does not download a toolchain." >&2; \
+		printf '%s\n' "error: local Go $$have is older than go.mod requires Go $$need. Install Go $$need or newer (CI pins Go 1.26.12). This Makefile sets GOTOOLCHAIN=local and does not download a toolchain." >&2; \
 		exit 1; \
 	fi
 

@@ -25,8 +25,8 @@ The Runtime does not implement a workflow engine or a generic Agent Framework.
 ## Go toolchain for local verification
 
 [`go.mod`](go.mod) declares Go 1.26.0 as the module minimum. The
-[Go test workflow](.github/workflows/go-tests.yml) pins and checks Go 1.26.11
-for repository verification. For comparable local checks, select Go 1.26.11
+[Go test workflow](.github/workflows/go-tests.yml) pins and checks Go 1.26.12
+for repository verification. For comparable local checks, select Go 1.26.12
 and run from a clean checkout:
 
 ```sh
@@ -34,8 +34,8 @@ and run from a clean checkout:
   set -e
   export GOTOOLCHAIN=local
   actual_go=$(go env GOVERSION)
-  if [ "$actual_go" != "go1.26.11" ]; then
-    printf 'Expected Go 1.26.11 for CI comparison; found %s.\n' "$actual_go" >&2
+  if [ "$actual_go" != "go1.26.12" ]; then
+    printf 'Expected Go 1.26.12 for CI comparison; found %s.\n' "$actual_go" >&2
     exit 1
   fi
   go mod verify
@@ -60,8 +60,8 @@ target runs `make help`. Those targets set `GOTOOLCHAIN=local` and use only
 the Go toolchain already on `PATH`. If `go` is missing, or older than the
 Go 1.26.0 minimum in [`go.mod`](go.mod), the target stops and does not
 download a toolchain. The
-[Go test workflow](.github/workflows/go-tests.yml) pins Go 1.26.11. A local
-Go 1.26.0 or newer satisfies the Makefile; Go 1.26.11 matches CI.
+[Go test workflow](.github/workflows/go-tests.yml) pins Go 1.26.12. A local
+Go 1.26.0 or newer satisfies the Makefile; Go 1.26.12 matches CI.
 
 ```sh
 make help
