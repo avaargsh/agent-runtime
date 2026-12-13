@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/avaargsh/agent-runtime/internal/contextdata"
 	"github.com/avaargsh/agent-runtime/internal/run"
@@ -125,27 +126,34 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	// Prototype one immutable record per fixture Turn. Explicit READ COMMITTED
 	// and a separate SELECT avoid reusing the INSERT statement's snapshot.
 	// This is not an authority fence or a production repository implementation.
-	replay := func(candidate []byte) error {
+	persist := func(ctx context.Context, tx pgx.Tx, turnID string, candidate []byte) error {
 		if err := contextdata.ValidateWorkspaceCheckpointRecord(candidate); err != nil {
 			return err
 		}
-		tx, err := reader.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(context.WithoutCancel(ctx))
-		if _, err := tx.Exec(ctx, `INSERT INTO test_workspace_checkpoint_wire (turn_id,checkpoint) VALUES ($1::uuid,$2) ON CONFLICT (turn_id) DO NOTHING`, prepared.TurnID, candidate); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO test_workspace_checkpoint_wire (turn_id,checkpoint) VALUES ($1::uuid,$2) ON CONFLICT (turn_id) DO NOTHING`, turnID, candidate); err != nil {
 			return err
 		}
 		var persisted []byte
-		if err := tx.QueryRow(ctx, `SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid`, prepared.TurnID).Scan(&persisted); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid`, turnID).Scan(&persisted); err != nil {
 			return err
 		}
 		if !bytes.Equal(candidate, persisted) {
 			return contextdata.ErrInvalidWorkspaceContext
 		}
+		return nil
+	}
+	write := func(ctx context.Context, turnID string, candidate []byte) error {
+		tx, err := reader.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(context.WithoutCancel(ctx))
+		if err := persist(ctx, tx, turnID, candidate); err != nil {
+			return err
+		}
 		return tx.Commit(ctx)
 	}
+	replay := func(candidate []byte) error { return write(ctx, prepared.TurnID, candidate) }
 	newExpected := expected
 	newExpected.ManifestRevision++
 	newReference := bytes.Replace(reference, []byte(`"manifest_revision":1`), []byte(`"manifest_revision":2`), 1)
@@ -210,6 +218,153 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		}
 		if err := reader.QueryRow(ctx, "SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", prepared.TurnID).Scan(&persisted); err != nil || !bytes.Equal(persisted, record) {
 			t.Fatalf("committed checkpoint changed: %v", err)
+		}
+	})
+	// Allocate new real Turns using the existing identity owner; each record
+	// is independently bound to its own Turn rather than reusing Turn 1.
+	newTurn := func(t *testing.T, index int32) (string, []byte, []byte) {
+		t.Helper()
+		id, err := store.GetOrCreateTemporalTurn(ctx, receipt.TenantID, receipt.RunID, receipt.WorkflowID, prepared.ExecutionID, index)
+		if err != nil || id.RunAttemptID != prepared.AttemptID || id.TurnID == prepared.TurnID {
+			t.Fatalf("new fixture Turn: %v", err)
+		}
+		claims := scope.Security.Claims()
+		claims.TurnID = id.TurnID
+		sec, err := securitycontext.New(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound := contextdata.WorkspaceCheckpointScope{Security: sec, RunIntentID: receipt.RunIntentID}
+		first, err := contextdata.BuildWorkspaceCheckpoint(bound, expected, reference, inline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := contextdata.BuildWorkspaceCheckpoint(bound, newExpected, newReference, newInline)
+		if err != nil || bytes.Equal(first, second) {
+			t.Fatalf("distinct Turn-bound records required: %v", err)
+		}
+		return id.TurnID, first, second
+	}
+	assertRecord := func(t *testing.T, turnID string, want []byte) {
+		t.Helper()
+		var persisted []byte
+		if err := pool.QueryRow(ctx, "SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", turnID).Scan(&persisted); err != nil || !bytes.Equal(want, persisted) {
+			t.Fatalf("unexpected committed record: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		index    int32
+		conflict bool
+	}{
+		{"first_write_same", 2, false},
+		{"first_write_conflict", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turnID, winner, other := newTurn(t, tc.index)
+			deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			first, err := reader.BeginTx(deadline, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.Rollback(ctx)
+			if err := persist(deadline, first, turnID, winner); err != nil {
+				t.Fatal(err)
+			}
+			second, err := reader.BeginTx(deadline, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstPID, secondPID := int32(first.Conn().PgConn().PID()), int32(second.Conn().PgConn().PID())
+			candidate, want := winner, error(nil)
+			if tc.conflict {
+				candidate, want = other, contextdata.ErrInvalidWorkspaceContext
+			}
+			result := make(chan error, 1)
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				defer second.Rollback(ctx)
+				err := persist(deadline, second, turnID, candidate)
+				if err == nil {
+					err = second.Commit(deadline)
+				}
+				result <- err
+			}()
+			defer func() {
+				cancel()
+				_ = first.Rollback(ctx)
+				<-finished
+			}()
+			// Prove the second writer actually waits for the uncommitted first
+			// insert; a goroutine start signal alone is not lock evidence.
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var blocked bool
+				if err := pool.QueryRow(deadline, "SELECT $1::integer = ANY(pg_blocking_pids($2::integer))", firstPID, secondPID).Scan(&blocked); err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-result:
+					t.Fatalf("second writer returned before lock wait: %v", err)
+				case <-deadline.Done():
+					t.Fatal("second writer never blocked on first insert")
+				case <-ticker.C:
+				}
+			}
+			if err := first.Commit(deadline); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-result:
+				if err != want {
+					t.Fatalf("second writer result %v, want %v", err, want)
+				}
+			case <-deadline.Done():
+				t.Fatal("second writer did not finish after commit")
+			}
+			assertRecord(t, turnID, winner)
+		})
+	}
+	t.Run("commit_failure_retry", func(t *testing.T) {
+		turnID, first, second := newTurn(t, 4)
+		// Inject a real deferred constraint failure at COMMIT in a test-only
+		// table, not a mocked driver error or a failure before INSERT.
+		if _, err := pool.Exec(ctx, `CREATE TABLE test_checkpoint_commit_fault (
+			turn_id uuid NOT NULL REFERENCES runtime_decision_turns(turn_id) DEFERRABLE INITIALLY DEFERRED
+		)`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := reader.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if err := persist(ctx, tx, turnID, first); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO test_checkpoint_commit_fault VALUES ('00000000-0000-4000-8000-000000000000')"); err != nil {
+			t.Fatalf("fault must remain deferred until COMMIT: %v", err)
+		}
+		var pgErr *pgconn.PgError
+		if err := tx.Commit(ctx); !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+			t.Fatalf("expected deferred foreign-key commit failure: %v", err)
+		}
+		var count int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", turnID).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("failed transaction retained checkpoint: %d %v", count, err)
+		}
+		if err := write(ctx, turnID, second); err != nil {
+			t.Fatalf("retry after rollback: %v", err)
+		}
+		assertRecord(t, turnID, second)
+		if err := write(ctx, turnID, first); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("rolled back record replaced committed retry: %v", err)
 		}
 	})
 }
