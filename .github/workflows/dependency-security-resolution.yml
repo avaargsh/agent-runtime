@@ -1,0 +1,65 @@
+name: Security dependency resolution (temporary candidate)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/dependency-security-resolution.yml'
+permissions:
+  contents: read
+env:
+  GOTOOLCHAIN: local
+  GOWORK: 'off'
+  GOSUMDB: sum.golang.org
+  GOPROXY: https://proxy.golang.org
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Resolve verified candidate module lock
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(go env GOVERSION)" = go1.26.12
+          go get go.opentelemetry.io/otel@v1.45.0 go.opentelemetry.io/otel/sdk@v1.45.0 go.opentelemetry.io/otel/trace@v1.45.0 go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.45.0 golang.org/x/net@v0.64.0
+          go mod tidy
+          go mod verify
+          test "$(go list -m -f '{{.Version}}' go.opentelemetry.io/otel/sdk)" = v1.45.0
+          test "$(go list -m -f '{{.Version}}' go.opentelemetry.io/otel/exporters/otlp/otlptrace)" = v1.45.0
+          test "$(go list -m -f '{{.Version}}' go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc)" = v1.45.0
+          test "$(go list -m -f '{{.Version}}' go.temporal.io/sdk)" = v1.50.0
+          test "$(go list -m -f '{{.Version}}' golang.org/x/net)" = v0.64.0
+          git diff -- go.mod go.sum
+          mkdir -p "$RUNNER_TEMP/module-candidate"
+          cp go.mod go.sum "$RUNNER_TEMP/module-candidate/"
+          git rev-parse HEAD > "$RUNNER_TEMP/module-candidate/SOURCE_HEAD"
+          go list -m all > "$RUNNER_TEMP/module-candidate/modules.txt"
+          (cd "$RUNNER_TEMP/module-candidate" && sha256sum go.mod go.sum SOURCE_HEAD modules.txt > SHA256SUMS)
+      - name: Upload candidate lock (not source acceptance)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: dependency-candidate-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/module-candidate/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Candidate build and scan
+        env:
+          GOBIN: ${{ runner.temp }}/security-tools
+          GOVULNDB: https://vuln.go.dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          "$GOBIN/govulncheck" ./...
