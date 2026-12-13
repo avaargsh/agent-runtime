@@ -13,6 +13,7 @@ import (
 	"github.com/avaargsh/agent-runtime/internal/contextdata"
 	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/securitycontext"
+	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -61,7 +62,7 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	if err := contextdata.ValidateWorkspaceCheckpointRecord(record); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `CREATE TABLE test_workspace_checkpoint_wire (
+	if _, err := pool.Exec(ctx, `CREATE TABLE runtime_workspace_checkpoints (
 		turn_id uuid PRIMARY KEY REFERENCES runtime_decision_turns(turn_id),
 		checkpoint bytea NOT NULL CHECK (octet_length(checkpoint) BETWEEN 1 AND 1024)
 	)`); err != nil {
@@ -70,10 +71,10 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	// Reuse the existing immutable execution identity trigger in this test
 	// schema only. No production checkpoint table or migration is installed.
 	for _, sql := range []string{
-		"CREATE TRIGGER test_checkpoint_no_mutation BEFORE UPDATE OR DELETE ON test_workspace_checkpoint_wire FOR EACH ROW EXECUTE FUNCTION reject_runtime_execution_identity_mutation()",
-		"CREATE TRIGGER test_checkpoint_no_truncate BEFORE TRUNCATE ON test_workspace_checkpoint_wire FOR EACH STATEMENT EXECUTE FUNCTION reject_runtime_execution_identity_mutation()",
-		"ALTER TABLE test_workspace_checkpoint_wire ENABLE ALWAYS TRIGGER test_checkpoint_no_mutation",
-		"ALTER TABLE test_workspace_checkpoint_wire ENABLE ALWAYS TRIGGER test_checkpoint_no_truncate",
+		"CREATE TRIGGER test_checkpoint_no_mutation BEFORE UPDATE OR DELETE ON runtime_workspace_checkpoints FOR EACH ROW EXECUTE FUNCTION reject_runtime_execution_identity_mutation()",
+		"CREATE TRIGGER test_checkpoint_no_truncate BEFORE TRUNCATE ON runtime_workspace_checkpoints FOR EACH STATEMENT EXECUTE FUNCTION reject_runtime_execution_identity_mutation()",
+		"ALTER TABLE runtime_workspace_checkpoints ENABLE ALWAYS TRIGGER test_checkpoint_no_mutation",
+		"ALTER TABLE runtime_workspace_checkpoints ENABLE ALWAYS TRIGGER test_checkpoint_no_truncate",
 	} {
 		if _, err := pool.Exec(ctx, sql); err != nil {
 			t.Fatal(err)
@@ -86,7 +87,7 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(writer.Close)
-	tag, err := writer.Exec(ctx, `INSERT INTO test_workspace_checkpoint_wire (turn_id,checkpoint) VALUES ($1::uuid,$2)`, prepared.TurnID, record)
+	tag, err := writer.Exec(ctx, `INSERT INTO runtime_workspace_checkpoints (turn_id,checkpoint) VALUES ($1::uuid,$2)`, prepared.TurnID, record)
 	if err != nil || tag.RowsAffected() != 1 {
 		t.Fatalf("persist fixture: %v", err)
 	}
@@ -98,7 +99,7 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	defer reader.Close()
 	var saved []byte
 	var normalized string
-	if err := reader.QueryRow(ctx, `SELECT checkpoint, convert_from(checkpoint,'UTF8')::jsonb::text FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid`, prepared.TurnID).Scan(&saved, &normalized); err != nil {
+	if err := reader.QueryRow(ctx, `SELECT checkpoint, convert_from(checkpoint,'UTF8')::jsonb::text FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid`, prepared.TurnID).Scan(&saved, &normalized); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("bytea_exact_reopen", func(t *testing.T) {
@@ -130,11 +131,11 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		if err := contextdata.ValidateWorkspaceCheckpointRecord(candidate); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO test_workspace_checkpoint_wire (turn_id,checkpoint) VALUES ($1::uuid,$2) ON CONFLICT (turn_id) DO NOTHING`, turnID, candidate); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO runtime_workspace_checkpoints (turn_id,checkpoint) VALUES ($1::uuid,$2) ON CONFLICT (turn_id) DO NOTHING`, turnID, candidate); err != nil {
 			return err
 		}
 		var persisted []byte
-		if err := tx.QueryRow(ctx, `SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid`, turnID).Scan(&persisted); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT checkpoint FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid`, turnID).Scan(&persisted); err != nil {
 			return err
 		}
 		if !bytes.Equal(candidate, persisted) {
@@ -198,9 +199,9 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		}
 	})
 	for _, mutation := range []struct{ name, sql string }{
-		{"update_denied", "UPDATE test_workspace_checkpoint_wire SET checkpoint=checkpoint"},
-		{"delete_denied", "DELETE FROM test_workspace_checkpoint_wire"},
-		{"truncate_denied", "TRUNCATE test_workspace_checkpoint_wire"},
+		{"update_denied", "UPDATE runtime_workspace_checkpoints SET checkpoint=checkpoint"},
+		{"delete_denied", "DELETE FROM runtime_workspace_checkpoints"},
+		{"truncate_denied", "TRUNCATE runtime_workspace_checkpoints"},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
 			_, err := reader.Exec(ctx, mutation.sql)
@@ -213,10 +214,10 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	t.Run("one_unchanged_record", func(t *testing.T) {
 		var count int
 		var persisted []byte
-		if err := reader.QueryRow(ctx, "SELECT count(*) FROM test_workspace_checkpoint_wire").Scan(&count); err != nil || count != 1 {
+		if err := reader.QueryRow(ctx, "SELECT count(*) FROM runtime_workspace_checkpoints").Scan(&count); err != nil || count != 1 {
 			t.Fatalf("unexpected checkpoint count %d: %v", count, err)
 		}
-		if err := reader.QueryRow(ctx, "SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", prepared.TurnID).Scan(&persisted); err != nil || !bytes.Equal(persisted, record) {
+		if err := reader.QueryRow(ctx, "SELECT checkpoint FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid", prepared.TurnID).Scan(&persisted); err != nil || !bytes.Equal(persisted, record) {
 			t.Fatalf("committed checkpoint changed: %v", err)
 		}
 	})
@@ -248,7 +249,7 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	assertRecord := func(t *testing.T, turnID string, want []byte) {
 		t.Helper()
 		var persisted []byte
-		if err := pool.QueryRow(ctx, "SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", turnID).Scan(&persisted); err != nil || !bytes.Equal(want, persisted) {
+		if err := pool.QueryRow(ctx, "SELECT checkpoint FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid", turnID).Scan(&persisted); err != nil || !bytes.Equal(want, persisted) {
 			t.Fatalf("unexpected committed record: %v", err)
 		}
 	}
@@ -356,7 +357,7 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 			t.Fatalf("expected deferred foreign-key commit failure: %v", err)
 		}
 		var count int
-		if err := pool.QueryRow(ctx, "SELECT count(*) FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", turnID).Scan(&count); err != nil || count != 0 {
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid", turnID).Scan(&count); err != nil || count != 0 {
 			t.Fatalf("failed transaction retained checkpoint: %d %v", count, err)
 		}
 		if err := write(ctx, turnID, second); err != nil {
@@ -398,6 +399,30 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		return tx.Commit(ctx)
 	}
 	current, currentRecord := scoped(t, 5)
+	t.Run("repository_save_recover", func(t *testing.T) {
+		for i := 0; i < 2; i++ {
+			if err := store.SaveWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, expected, reference, inline); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Independent pool and Store instance, no process-local checkpoint cache.
+		reopened := postgres.New(reader)
+		got, err := reopened.RecoverWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, expected, reference, inline)
+		if err != nil || !bytes.Equal(got.Content(), raw) || got.ReferenceDigest() != fmt.Sprintf("sha256:%x", sha256.Sum256(reference)) {
+			t.Fatalf("repository recovery: %v", err)
+		}
+		assertRecord(t, current.Security.TurnID(), currentRecord)
+	})
+	t.Run("repository_conflicting_observation", func(t *testing.T) {
+		if err := store.SaveWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, newExpected, newReference, newInline); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("conflicting observation not rejected: %v", err)
+		}
+		got, err := store.RecoverWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, newExpected, newReference, newInline)
+		if err != contextdata.ErrInvalidWorkspaceContext || got.Content() != nil || got.ReferenceDigest() != "" {
+			t.Fatalf("conflicting observation recovered: %v", err)
+		}
+		assertRecord(t, current.Security.TurnID(), currentRecord)
+	})
 	t.Run("scope_current", func(t *testing.T) {
 		if err := fencedWrite(current, prepared.ExecutionID, currentRecord, pgx.ReadCommitted); err != nil {
 			t.Fatal(err)
@@ -405,6 +430,28 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		assertRecord(t, current.Security.TurnID(), currentRecord)
 	})
 	next, nextRecord := scoped(t, 6)
+	t.Run("repository_missing_or_invalid", func(t *testing.T) {
+		got, err := store.RecoverWorkspaceCheckpoint(ctx, next, prepared.ExecutionID, expected, reference, inline)
+		if err != contextdata.ErrInvalidWorkspaceContext || got.Content() != nil || got.ReferenceDigest() != "" {
+			t.Fatalf("missing record recovered: %v", err)
+		}
+		if err := store.SaveWorkspaceCheckpoint(ctx, next, prepared.ExecutionID, expected, reference, []byte("invalid")); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("invalid content not rejected: %v", err)
+		}
+		var count int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid", next.Security.TurnID()).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("invalid or missing operation created a row: %d %v", count, err)
+		}
+	})
+	t.Run("repository_stale_turn", func(t *testing.T) {
+		if err := store.SaveWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, expected, reference, inline); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("stale Turn replay accepted: %v", err)
+		}
+		got, err := store.RecoverWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, expected, reference, inline)
+		if err != contextdata.ErrInvalidWorkspaceContext || got.Content() != nil || got.ReferenceDigest() != "" {
+			t.Fatalf("stale Turn recovered: %v", err)
+		}
+	})
 	t.Run("scope_stale_turn", func(t *testing.T) {
 		if err := fencedWrite(current, prepared.ExecutionID, currentRecord, pgx.ReadCommitted); err != contextdata.ErrInvalidWorkspaceContext {
 			t.Fatalf("stale Turn was not denied: %v", err)
@@ -513,9 +560,22 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 			t.Fatal("scope check did not finish")
 		}
 		var count int
-		if err := pool.QueryRow(ctx, "SELECT count(*) FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", next.Security.TurnID()).Scan(&count); err != nil || count != 0 {
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid", next.Security.TurnID()).Scan(&count); err != nil || count != 0 {
 			t.Fatalf("denied checkpoint persisted: %d %v", count, err)
 		}
 		assertRecord(t, current.Security.TurnID(), currentRecord)
+	})
+	t.Run("repository_cancelled", func(t *testing.T) {
+		if err := store.SaveWorkspaceCheckpoint(ctx, next, prepared.ExecutionID, expected, reference, inline); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("cancelled Run saved checkpoint: %v", err)
+		}
+		got, err := store.RecoverWorkspaceCheckpoint(ctx, next, prepared.ExecutionID, expected, reference, inline)
+		if err != contextdata.ErrInvalidWorkspaceContext || got.Content() != nil || got.ReferenceDigest() != "" {
+			t.Fatalf("cancelled Run recovered content: %v", err)
+		}
+		var count int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid", next.Security.TurnID()).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("cancelled repository operation created a row: %d %v", count, err)
+		}
 	})
 }
