@@ -3,6 +3,8 @@ name: Runtime Temporal ID persistence (test-only)
 on:
   pull_request:
     paths:
+      - "go.mod"
+      - "go.sum"
       - "internal/store/postgres/runtime_temporal_e2e_test.go"
       - "internal/store/postgres/runtime_start_outbox*"
       - "internal/store/postgres/development_start_dispatch_integration_test.go"
@@ -58,7 +60,12 @@ jobs:
       - name: Verify patched Go toolchain
         run: test "$(go env GOVERSION)" = "go1.26.12"
       - name: Real Temporal Server + Worker restart, durable Workflow ID and PostgreSQL fencing
-        run: go test -race -count=1 -v -run '^(TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity|TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart|TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow|TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK)$' ./internal/store/postgres
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^(TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity|TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart|TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow|TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK)$' ./internal/store/postgres | tee "${RUNNER_TEMP}/temporal-identity-tests.log"
+          for probe in TestTemporalStartLostACKAndServerWorkerRestartPreservesWorkflowIdentity TestDevelopmentStartDispatcherRecoversCommittedWorkflowWithoutSecondStart TestDevelopmentStartDispatcherDoesNotAcknowledgeUnrelatedWorkflow TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK; do
+            grep -Fq -- "--- PASS: $probe (" "${RUNNER_TEMP}/temporal-identity-tests.log"
+          done
 
       - name: Real Worker SIGKILL after business checkpoint commit and before ACK
         run: |
