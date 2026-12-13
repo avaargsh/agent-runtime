@@ -81,14 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP}/coding-cancellation-fence.log"
-          go test -race -count=1 -v -run '^(TestCodingObservationWaitsForCancellation|TestProcess03ModelReservationAfterCommittedCancellation)        shell: bash
-        run: |
-          set -euo pipefail
-          go test -race -count=1 -v -run '^TestLifecycleInspectionRealMTLSAndPostgreSQL$' ./internal/store/postgres | tee "${RUNNER_TEMP}/lifecycle-inspection.log"
-          for status in SUCCEEDED FAILED CANCELLED; do
-            grep -Fq -- "--- PASS: TestLifecycleInspectionRealMTLSAndPostgreSQL/$status (" "${RUNNER_TEMP}/lifecycle-inspection.log"
-          done
- ./internal/store/postgres | tee "$log"
+          go test -race -count=1 -v -run '^(TestCodingObservationWaitsForCancellation|TestProcess03ModelReservationAfterCommittedCancellation)$' ./internal/store/postgres | tee "$log"
           for isolation in read_committed repeatable_read serializable; do
             for action in model_reservation issue_reservation issue_receipt; do
               grep -Fq -- "--- PASS: TestCodingObservationWaitsForCancellation/$isolation/$action (" "$log"
