@@ -5,12 +5,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/avaargsh/agent-runtime/internal/contextdata"
 	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/securitycontext"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -63,6 +66,18 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	)`); err != nil {
 		t.Fatal(err)
 	}
+	// Reuse the existing immutable execution identity trigger in this test
+	// schema only. No production checkpoint table or migration is installed.
+	for _, sql := range []string{
+		"CREATE TRIGGER test_checkpoint_no_mutation BEFORE UPDATE OR DELETE ON test_workspace_checkpoint_wire FOR EACH ROW EXECUTE FUNCTION reject_runtime_execution_identity_mutation()",
+		"CREATE TRIGGER test_checkpoint_no_truncate BEFORE TRUNCATE ON test_workspace_checkpoint_wire FOR EACH STATEMENT EXECUTE FUNCTION reject_runtime_execution_identity_mutation()",
+		"ALTER TABLE test_workspace_checkpoint_wire ENABLE ALWAYS TRIGGER test_checkpoint_no_mutation",
+		"ALTER TABLE test_workspace_checkpoint_wire ENABLE ALWAYS TRIGGER test_checkpoint_no_truncate",
+	} {
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Commit through a separate pool and then close it to ensure the read is
 	// not a same-connection or in-memory replay.
 	writer, err := pgxpool.NewWithConfig(ctx, pool.Config())
@@ -105,6 +120,96 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		got, err := contextdata.RecoverWorkspaceCheckpoint(scope, stale, saved, reference, inline)
 		if err != contextdata.ErrInvalidWorkspaceContext || got.Content() != nil {
 			t.Fatal("stale observation restored data")
+		}
+	})
+	// Prototype one immutable record per fixture Turn. Explicit READ COMMITTED
+	// and a separate SELECT avoid reusing the INSERT statement's snapshot.
+	// This is not an authority fence or a production repository implementation.
+	replay := func(candidate []byte) error {
+		if err := contextdata.ValidateWorkspaceCheckpointRecord(candidate); err != nil {
+			return err
+		}
+		tx, err := reader.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(context.WithoutCancel(ctx))
+		if _, err := tx.Exec(ctx, `INSERT INTO test_workspace_checkpoint_wire (turn_id,checkpoint) VALUES ($1::uuid,$2) ON CONFLICT (turn_id) DO NOTHING`, prepared.TurnID, candidate); err != nil {
+			return err
+		}
+		var persisted []byte
+		if err := tx.QueryRow(ctx, `SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid`, prepared.TurnID).Scan(&persisted); err != nil {
+			return err
+		}
+		if !bytes.Equal(candidate, persisted) {
+			return contextdata.ErrInvalidWorkspaceContext
+		}
+		return tx.Commit(ctx)
+	}
+	newExpected := expected
+	newExpected.ManifestRevision++
+	newReference := bytes.Replace(reference, []byte(`"manifest_revision":1`), []byte(`"manifest_revision":2`), 1)
+	newInline := bytes.Replace(inline, []byte(`"manifest_revision":1`), []byte(`"manifest_revision":2`), 1)
+	conflict, err := contextdata.BuildWorkspaceCheckpoint(scope, newExpected, newReference, newInline)
+	if err != nil || bytes.Equal(conflict, record) {
+		t.Fatalf("fixture requires a distinct valid record: %v", err)
+	}
+	t.Run("identical_replay", func(t *testing.T) {
+		if err := replay(record); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("conflicting_replay", func(t *testing.T) {
+		if err := replay(conflict); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("different valid record was not rejected: %v", err)
+		}
+	})
+	t.Run("concurrent_replay", func(t *testing.T) {
+		const workers = 8
+		results := make(chan error, workers)
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			go func(i int) {
+				<-start
+				candidate, want := record, error(nil)
+				if i%2 != 0 {
+					candidate, want = conflict, contextdata.ErrInvalidWorkspaceContext
+				}
+				if err := replay(candidate); err != want {
+					results <- fmt.Errorf("worker %d: got %v, want %v", i, err, want)
+					return
+				}
+				results <- nil
+			}(i)
+		}
+		close(start)
+		for i := 0; i < workers; i++ {
+			if err := <-results; err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for _, mutation := range []struct{ name, sql string }{
+		{"update_denied", "UPDATE test_workspace_checkpoint_wire SET checkpoint=checkpoint"},
+		{"delete_denied", "DELETE FROM test_workspace_checkpoint_wire"},
+		{"truncate_denied", "TRUNCATE test_workspace_checkpoint_wire"},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			_, err := reader.Exec(ctx, mutation.sql)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || pgErr.Message != "immutable Runtime Attempt/Turn execution identity" {
+				t.Fatalf("expected immutable trigger rejection: %v", err)
+			}
+		})
+	}
+	t.Run("one_unchanged_record", func(t *testing.T) {
+		var count int
+		var persisted []byte
+		if err := reader.QueryRow(ctx, "SELECT count(*) FROM test_workspace_checkpoint_wire").Scan(&count); err != nil || count != 1 {
+			t.Fatalf("unexpected checkpoint count %d: %v", count, err)
+		}
+		if err := reader.QueryRow(ctx, "SELECT checkpoint FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", prepared.TurnID).Scan(&persisted); err != nil || !bytes.Equal(persisted, record) {
+			t.Fatalf("committed checkpoint changed: %v", err)
 		}
 	})
 }
