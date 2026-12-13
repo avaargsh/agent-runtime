@@ -367,4 +367,155 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 			t.Fatalf("rolled back record replaced committed retry: %v", err)
 		}
 	})
+	// Exercise the actual internal scope lock in the same transaction as
+	// the test-only record write. No production table is introduced here.
+	scoped := func(t *testing.T, index int32) (contextdata.WorkspaceCheckpointScope, []byte) {
+		t.Helper()
+		turnID, candidate, _ := newTurn(t, index)
+		claims := scope.Security.Claims()
+		claims.TurnID = turnID
+		sec, err := securitycontext.New(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return contextdata.WorkspaceCheckpointScope{Security: sec, RunIntentID: receipt.RunIntentID}, candidate
+	}
+	fenced := func(ctx context.Context, tx pgx.Tx, bound contextdata.WorkspaceCheckpointScope, execution string, candidate []byte) error {
+		if err := store.LockWorkspaceCheckpointScopeForTest(ctx, tx, bound, execution); err != nil {
+			return err
+		}
+		return persist(ctx, tx, bound.Security.TurnID(), candidate)
+	}
+	fencedWrite := func(bound contextdata.WorkspaceCheckpointScope, execution string, candidate []byte, isolation pgx.TxIsoLevel) error {
+		tx, err := reader.BeginTx(ctx, pgx.TxOptions{IsoLevel: isolation})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		if err := fenced(ctx, tx, bound, execution, candidate); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	current, currentRecord := scoped(t, 5)
+	t.Run("scope_current", func(t *testing.T) {
+		if err := fencedWrite(current, prepared.ExecutionID, currentRecord, pgx.ReadCommitted); err != nil {
+			t.Fatal(err)
+		}
+		assertRecord(t, current.Security.TurnID(), currentRecord)
+	})
+	next, nextRecord := scoped(t, 6)
+	t.Run("scope_stale_turn", func(t *testing.T) {
+		if err := fencedWrite(current, prepared.ExecutionID, currentRecord, pgx.ReadCommitted); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("stale Turn was not denied: %v", err)
+		}
+	})
+	t.Run("scope_mismatch", func(t *testing.T) {
+		for name, mutate := range map[string]func(*securitycontext.Claims){
+			"tenant":  func(c *securitycontext.Claims) { c.TenantID = "other-tenant" },
+			"subject": func(c *securitycontext.Claims) { c.SubjectID = "other-subject" },
+			"actor":   func(c *securitycontext.Claims) { c.ActorID = "other-actor" },
+			"agent":   func(c *securitycontext.Claims) { c.AgentID = "other-agent" },
+			"release": func(c *securitycontext.Claims) { c.AgentReleaseID = "other-release" },
+			"session": func(c *securitycontext.Claims) { c.SessionID = "other-session" },
+			"attempt": func(c *securitycontext.Claims) { c.RunAttemptID = "00000000-0000-4000-8000-000000000001" },
+			"policy":  func(c *securitycontext.Claims) { c.PolicyRevision = "other-policy" },
+		} {
+			t.Run(name, func(t *testing.T) {
+				claims := next.Security.Claims()
+				mutate(&claims)
+				sec, err := securitycontext.New(claims)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wrong := contextdata.WorkspaceCheckpointScope{Security: sec, RunIntentID: next.RunIntentID}
+				if err := fencedWrite(wrong, prepared.ExecutionID, nextRecord, pgx.ReadCommitted); err != contextdata.ErrInvalidWorkspaceContext {
+					t.Fatalf("scope mismatch not denied: %v", err)
+				}
+			})
+		}
+		wrong := next
+		wrong.RunIntentID = "00000000-0000-4000-8000-000000000002"
+		if err := fencedWrite(wrong, prepared.ExecutionID, nextRecord, pgx.ReadCommitted); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("wrong RunIntent not denied: %v", err)
+		}
+		if err := fencedWrite(next, "00000000-0000-4000-8000-000000000003", nextRecord, pgx.ReadCommitted); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("wrong Temporal execution not denied: %v", err)
+		}
+	})
+	t.Run("scope_wrong_isolation", func(t *testing.T) {
+		for _, isolation := range []pgx.TxIsoLevel{pgx.RepeatableRead, pgx.Serializable} {
+			if err := fencedWrite(next, prepared.ExecutionID, nextRecord, isolation); err != contextdata.ErrInvalidWorkspaceContext {
+				t.Fatalf("unsupported isolation %s not denied: %v", isolation, err)
+			}
+		}
+	})
+	t.Run("scope_cancellation_wait", func(t *testing.T) {
+		deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		cancellation, err := pool.BeginTx(deadline, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cancellation.Rollback(ctx)
+		tag, err := cancellation.Exec(deadline, "UPDATE runs SET status='CANCELLED', updated_at=clock_timestamp() WHERE tenant_id=$1 AND run_id=$2::uuid AND status='RUNNING'", receipt.TenantID, receipt.RunID)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("fixture cancellation: %v", err)
+		}
+		worker, err := reader.BeginTx(deadline, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelPID, workerPID := int32(cancellation.Conn().PgConn().PID()), int32(worker.Conn().PgConn().PID())
+		result := make(chan error, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer worker.Rollback(ctx)
+			err := fenced(deadline, worker, next, prepared.ExecutionID, nextRecord)
+			if err == nil {
+				err = worker.Commit(deadline)
+			}
+			result <- err
+		}()
+		defer func() {
+			cancel()
+			_ = cancellation.Rollback(ctx)
+			<-done
+		}()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var blocked bool
+			if err := pool.QueryRow(deadline, "SELECT $1::integer = ANY(pg_blocking_pids($2::integer))", cancelPID, workerPID).Scan(&blocked); err != nil {
+				t.Fatal(err)
+			}
+			if blocked {
+				break
+			}
+			select {
+			case err := <-result:
+				t.Fatalf("scope check returned before cancellation lock wait: %v", err)
+			case <-deadline.Done():
+				t.Fatal("scope check never waited for Run lock")
+			case <-ticker.C:
+			}
+		}
+		if err := cancellation.Commit(deadline); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-result:
+			if err != contextdata.ErrInvalidWorkspaceContext {
+				t.Fatalf("committed cancellation not denied: %v", err)
+			}
+		case <-deadline.Done():
+			t.Fatal("scope check did not finish")
+		}
+		var count int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM test_workspace_checkpoint_wire WHERE turn_id=$1::uuid", next.Security.TurnID()).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("denied checkpoint persisted: %d %v", count, err)
+		}
+		assertRecord(t, current.Security.TurnID(), currentRecord)
+	})
 }
