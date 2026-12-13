@@ -154,7 +154,7 @@ func (s *Store) ReserveDisposableIssueObservation(ctx context.Context, cp run.Co
 	if s == nil || s.pool == nil {
 		return IssueObservation{}, false, run.ErrRepositoryUnavailable
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginCancellationFencedObservation(ctx)
 	if err != nil {
 		return IssueObservation{}, false, run.ErrRepositoryUnavailable
 	}
@@ -192,7 +192,7 @@ func (s *Store) RecordDisposableIssueReceipt(ctx context.Context, cp run.CodingC
 	if s == nil || s.pool == nil {
 		return IssueObservation{}, run.ErrRepositoryUnavailable
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginCancellationFencedObservation(ctx)
 	if err != nil {
 		return IssueObservation{}, run.ErrRepositoryUnavailable
 	}

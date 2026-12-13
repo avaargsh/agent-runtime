@@ -23,7 +23,7 @@ func (s *Store) ReserveDisposableModelObservation(ctx context.Context, cp run.Co
 		return false, err
 	}
 	requests := s.modelRequestRelation()
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginCancellationFencedObservation(ctx)
 	if err != nil {
 		return false, run.ErrRepositoryUnavailable
 	}
