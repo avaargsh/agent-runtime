@@ -22,6 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version: '1.26.12'
@@ -31,12 +33,43 @@ jobs:
           go version
       - name: Verify committed Go module lock
         run: |
-          go mod tidy
+          go mod verify
+          go mod tidy -diff
           git diff --exit-code -- go.mod go.sum
       - name: Run tests with race detector
         run: go test -race -count=1 ./...
       - name: Vet
         run: go vet ./...
+      - name: Scan Go source for known vulnerabilities
+        env:
+          GOBIN: ${{ runner.temp }}/runtime-scan-tools
+          GOVULNDB: https://vuln.go.dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go version -m "$GOBIN/govulncheck" | tee "$RUNNER_TEMP/govulncheck-scanner.txt"
+          for scope in source tests; do
+            args=()
+            if [[ "$scope" == tests ]]; then args=(-test); fi
+            "$GOBIN/govulncheck" "${args[@]}" -show verbose -db https://vuln.go.dev ./... | tee "$RUNNER_TEMP/govulncheck-$scope.log"
+            if grep -Eq '^Vulnerability #[0-9]+:' "$RUNNER_TEMP/govulncheck-$scope.log"; then
+              echo 'scan reported a vulnerability record, including module-only findings; fail closed' >&2
+              exit 1
+            fi
+          done
+          git diff --exit-code -- go.mod go.sum
+      - name: Retain vulnerability scan evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: go-vulnerability-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/govulncheck-scanner.txt
+            ${{ runner.temp }}/govulncheck-source.log
+            ${{ runner.temp }}/govulncheck-tests.log
+          if-no-files-found: warn
+          retention-days: 7
       - name: Check formatting
         run: |
           gofmt -d cmd internal
