@@ -37,6 +37,17 @@ jobs:
         run: go test -race -count=1 ./...
       - name: Vet
         run: go vet ./...
+      - name: Scan Go source for known vulnerabilities
+        env:
+          GOBIN: ${{ runner.temp }}/runtime-scan-tools
+          GOVULNDB: https://vuln.go.dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go version -m "$GOBIN/govulncheck"
+          "$GOBIN/govulncheck" ./...
+          git diff --exit-code -- go.mod go.sum
       - name: Check formatting
         run: |
           gofmt -d cmd internal
