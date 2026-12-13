@@ -27,6 +27,25 @@ type workspaceCheckpointWire struct {
 	InlineDigest    string `json:"inline_digest"`
 }
 
+// ValidateWorkspaceCheckpointRecord validates only the canonical metadata
+// representation before storage or recovery. A well-formed digest is not
+// proof of authenticity, authority or correspondence to a current artifact.
+func ValidateWorkspaceCheckpointRecord(record []byte) error {
+	if len(record) == 0 || len(record) > maxWorkspaceCheckpointBytes {
+		return ErrInvalidWorkspaceContext
+	}
+	var wire workspaceCheckpointWire
+	if err := json.Unmarshal(record, &wire); err != nil || wire.Version != 1 ||
+		!validDigest(wire.ScopeDigest) || !validDigest(wire.ReferenceDigest) || !validDigest(wire.InlineDigest) {
+		return ErrInvalidWorkspaceContext
+	}
+	canonical, err := json.Marshal(wire)
+	if err != nil || !bytes.Equal(canonical, record) {
+		return ErrInvalidWorkspaceContext
+	}
+	return nil
+}
+
 // BuildWorkspaceCheckpoint validates the current pair and returns canonical
 // metadata suitable for a trusted, independently scoped durable store. It
 // does not persist the record or grant access to the content.
@@ -40,7 +59,7 @@ func BuildWorkspaceCheckpoint(scope WorkspaceCheckpointScope, expected ExpectedW
 // selectors or authority from checkpoint bytes. A changed observation cannot
 // silently replace the original. This is same-attempt recovery only.
 func RecoverWorkspaceCheckpoint(scope WorkspaceCheckpointScope, expected ExpectedWorkspaceArtifact, checkpoint, reference, inline []byte) (VerifiedWorkspaceInline, error) {
-	if len(checkpoint) == 0 || len(checkpoint) > maxWorkspaceCheckpointBytes {
+	if ValidateWorkspaceCheckpointRecord(checkpoint) != nil {
 		return VerifiedWorkspaceInline{}, ErrInvalidWorkspaceContext
 	}
 	wire, verified, err := verifyWorkspaceCheckpoint(scope, expected, reference, inline)
