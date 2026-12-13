@@ -1,79 +1,58 @@
 # Local Go toolchain
 
-The [README](../README.md) verification block selects Go 1.26.11, sets
-`GOTOOLCHAIN=local`, and checks `go env GOVERSION`. `GOTOOLCHAIN=local` does
-not download a toolchain.
+Use the exact patch version pinned by the [README](../README.md) and
+[Go test workflow](../.github/workflows/go-tests.yml), not just the minimum
+version in `go.mod`. The current verification pin is Go 1.26.12.
+`GOTOOLCHAIN=local` does not download a toolchain.
 
-## Stock Go fails that check
+## Install the pinned Go version
 
-On Ubuntu 24.04.5 LTS, the Go already on `PATH` was `/usr/bin/go`:
-
-```text
-go version go1.22.2 linux/amd64
-```
-
-Running the README assertion with that binary exited 1:
-
-```sh
-export PATH=/usr/bin:/bin
-export GOTOOLCHAIN=local
-test "$(go env GOVERSION)" = "go1.26.11"
-```
-
-## Install Go 1.26.11
-
-The original Ubuntu 24.04.5 LTS validation recorded the following SHA-256
-for `go1.26.11.linux-amd64.tar.gz` from the official
-[Go downloads index](https://go.dev/dl/?mode=json&include=all):
-`9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec`.
-Confirm this checksum against the official index before installing. This example
-is for Linux amd64 only; select the correct archive and published digest on
-other platforms.
-
-The following revised procedure checks the downloaded bytes before extracting
-and uses a fresh versioned installation directory rather than deleting an
-existing Go SDK. It requires `curl`, `sha256sum`, and `tar`.
+The following Linux amd64 example verifies the official archive digest
+before extraction and never overwrites an existing SDK. Select the correct
+archive for other platforms. Obtain the SHA-256 for the exact archive from
+the [official Go downloads index](https://go.dev/dl/?mode=json&include=all).
+Do not reuse a checksum from another version.
 
 ```sh
 (
   set -eu
-  sdk="$HOME/sdk/go1.26.11"
-  archive=go1.26.11.linux-amd64.tar.gz
-  sha=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+  version=go1.26.12 # Match the current README/workflow pin.
+  archive="$version.linux-amd64.tar.gz"
+  sdk="$HOME/sdk/$version"
+  printf 'Official SHA-256 for %s: ' "$archive"
+  read -r sha
+  printf '%s\n' "$sha" | grep -Eq '^[0-9a-f]{64}$'
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   curl -fsSL -o "$tmp/$archive" "https://go.dev/dl/$archive"
   (cd "$tmp" && printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -)
   mkdir -p "$HOME/sdk"
-  # mkdir fails if this destination already exists; do not overwrite it.
   mkdir "$sdk"
   tar -C "$sdk" -xzf "$tmp/$archive"
-  GOTOOLCHAIN=local "$sdk/go/bin/go" version
-  test "$(GOTOOLCHAIN=local "$sdk/go/bin/go" env GOVERSION)" = go1.26.11
+  test "$(GOTOOLCHAIN=local "$sdk/go/bin/go" env GOVERSION)" = "$version"
 )
 ```
 
-After a successful installation, select it in your current shell:
+Then select the verified installation:
 
 ```sh
-export PATH="$HOME/sdk/go1.26.11/go/bin:$PATH"
+export PATH="$HOME/sdk/go1.26.12/go/bin:$PATH"
 export GOTOOLCHAIN=local
-test "$(go env GOVERSION)" = "go1.26.11"
+test "$(go env GOVERSION)" = "go1.26.12"
 ```
 
-If the versioned destination already exists, inspect it and reuse a verified
-installation or choose a fresh destination. Do not delete an existing SDK
-as part of these instructions. If extraction fails, the new directory may
-contain a partial installation; inspect it before retrying.
+If the directory already exists, inspect and reuse a verified installation.
+If extraction fails, inspect the partial installation before retrying.
+This revised 1.26.12 installation procedure has not been executed in the
+historical validation below.
 
-The results below describe the original installation and verification, not
-a rerun of this revised procedure.
+## Historical validation (Go 1.26.11)
 
-Observed `go version` after that install:
-
-```text
-go version go1.26.11 linux/amd64
-```
+The original Ubuntu 24.04.5 LTS validation used the stock Go 1.22.2.
+The README assertion for Go 1.26.11 then exited 1. After installing
+Go 1.26.11, the recorded official Linux amd64 archive SHA-256 was
+`9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec`.
+This is historical evidence only, not the checksum for Go 1.26.12.
 
 ## README block after that install
 
