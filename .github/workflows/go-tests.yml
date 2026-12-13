@@ -1,6 +1,7 @@
 name: Go Runtime tests
 
 on:
+  workflow_dispatch:
   pull_request:
   # Validate the final merge commit, not only its pull-request source head.
   push:
@@ -14,7 +15,7 @@ env:
   GOTOOLCHAIN: local
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -41,6 +42,7 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Scan Go source for known vulnerabilities
+        timeout-minutes: 15
         env:
           GOBIN: ${{ runner.temp }}/runtime-scan-tools
           GOVULNDB: https://vuln.go.dev
