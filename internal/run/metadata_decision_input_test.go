@@ -51,3 +51,27 @@ func TestMetadataInputRejectsAmbiguousOrUnsupportedData(t *testing.T) {
 		})
 	}
 }
+
+// TestMetadataInputMatchesACPCandidateDigest pins the same Unicode/HTML fixture
+// as ACP PR #183, source 7dc0bc107e03e3d38daeb5ad6d1a780b17af57eb,
+// TestCurrentDataHubCandidateSources. It is a digest contract, not an
+// authorization grant or live cross-service acceptance.
+func TestMetadataInputMatchesACPCandidateDigest(t *testing.T) {
+	const want = "sha256:689a81e9a0f76710b326fa933da1705425a662810301eab0c48692c46c195952"
+	plain := strings.Replace(metadataFixture, "finance.销售", "销售<&>", 1)
+	escaped := strings.Replace(plain, "<&>", `\u003c\u0026\u003e`, 1)
+	reordered := strings.Replace(plain, `"objective":"datahub_lineage_capture","scope":`, `"scope":`, 1)
+	reordered = strings.TrimSuffix(reordered, "}") + `, "objective": "datahub_lineage_capture"}`
+	for name, raw := range map[string]string{"literal Unicode and HTML": plain, "Go JSON escaped": escaped, "storage ordering": reordered} {
+		t.Run(name, func(t *testing.T) {
+			got, err := DigestMetadataDecisionInput([]byte(raw))
+			if err != nil || got != want {
+				t.Fatalf("ACP candidate digest mismatch: %s %v", got, err)
+			}
+		})
+	}
+	changed := strings.Replace(plain, "销售", "成本", 1)
+	if got, err := DigestMetadataDecisionInput([]byte(changed)); err != nil || got == want {
+		t.Fatalf("changed dataset not bound: %s %v", got, err)
+	}
+}
