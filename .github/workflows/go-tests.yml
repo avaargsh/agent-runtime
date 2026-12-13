@@ -76,12 +76,13 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run PostgreSQL integration tests
         run: go test -race -count=1 ./internal/store/postgres/...
-      - name: Require cancellation fence evidence for every PostgreSQL scenario
+      - name: Require PostgreSQL upgrade and cancellation regression evidence
         shell: bash
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP}/coding-cancellation-fence.log"
-          go test -race -count=1 -v -run '^(TestCodingObservationWaitsForCancellation|TestProcess03ModelReservationAfterCommittedCancellation)$' ./internal/store/postgres | tee "$log"
+          go test -race -count=1 -v -run '^(TestCodingObservationWaitsForCancellation|TestProcess03ModelReservationAfterCommittedCancellation|TestCodingMigrationV16PreservesRunAndOutbox)$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- "--- PASS: TestCodingMigrationV16PreservesRunAndOutbox (" "$log"
           for isolation in read_committed repeatable_read serializable; do
             for action in model_reservation issue_reservation issue_receipt; do
               grep -Fq -- "--- PASS: TestCodingObservationWaitsForCancellation/$isolation/$action (" "$log"
