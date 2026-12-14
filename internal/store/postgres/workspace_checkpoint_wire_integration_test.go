@@ -19,8 +19,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// This test-only table exercises the exact wire representation in the existing
-// isolated PostgreSQL schema. It is not a production migration or store API.
+// Exercise the exact wire representation and Store API against the same
+// registered schema as the Catalog and ACL rehearsals, in an isolated schema.
 func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	pool, store := newTestStore(t)
 	ctx := context.Background()
@@ -62,23 +62,8 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	if err := contextdata.ValidateWorkspaceCheckpointRecord(record); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `CREATE TABLE runtime_workspace_checkpoints (
-		turn_id uuid PRIMARY KEY REFERENCES runtime_decision_turns(turn_id),
-		checkpoint bytea NOT NULL CHECK (octet_length(checkpoint) BETWEEN 1 AND 1024)
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	// Reuse the existing immutable execution identity trigger in this test
-	// schema only. No production checkpoint table or migration is installed.
-	for _, sql := range []string{
-		"CREATE TRIGGER test_checkpoint_no_mutation BEFORE UPDATE OR DELETE ON runtime_workspace_checkpoints FOR EACH ROW EXECUTE FUNCTION reject_runtime_execution_identity_mutation()",
-		"CREATE TRIGGER test_checkpoint_no_truncate BEFORE TRUNCATE ON runtime_workspace_checkpoints FOR EACH STATEMENT EXECUTE FUNCTION reject_runtime_execution_identity_mutation()",
-		"ALTER TABLE runtime_workspace_checkpoints ENABLE ALWAYS TRIGGER test_checkpoint_no_mutation",
-		"ALTER TABLE runtime_workspace_checkpoints ENABLE ALWAYS TRIGGER test_checkpoint_no_truncate",
-	} {
-		if _, err := pool.Exec(ctx, sql); err != nil {
-			t.Fatal(err)
-		}
+	if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err != nil {
+		t.Fatalf("registered schema failed catalog attestation before Store rehearsal: %v", err)
 	}
 	// Commit through a separate pool and then close it to ensure the read is
 	// not a same-connection or in-memory replay.
@@ -206,7 +191,7 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		t.Run(mutation.name, func(t *testing.T) {
 			_, err := reader.Exec(ctx, mutation.sql)
 			var pgErr *pgconn.PgError
-			if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || pgErr.Message != "immutable Runtime Attempt/Turn execution identity" {
+			if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || pgErr.Message != "immutable Runtime business checkpoint" {
 				t.Fatalf("expected immutable trigger rejection: %v", err)
 			}
 		})

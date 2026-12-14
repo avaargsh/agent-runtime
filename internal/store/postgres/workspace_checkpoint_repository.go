@@ -11,10 +11,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// workspaceCheckpointRelation pins the future checkpoint table to the same
+// workspaceCheckpointRelation pins the registered checkpoint table to the same
 // validated startup schema as the Run and Attempt authority. It never creates
-// tables on demand. The schema migration and catalog attestation must precede
-// any production caller.
+// tables on demand. A successful schema migration and catalog attestation must
+// precede any production caller.
 func (s *Store) workspaceCheckpointRelation() (string, error) {
 	if _, _, _, _, err := s.harnessRelations(); err != nil {
 		return "", run.ErrRepositoryUnavailable

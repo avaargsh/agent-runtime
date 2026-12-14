@@ -90,12 +90,12 @@ func TestCodingMigrationV16PreservesRunAndOutbox(t *testing.T) {
 		if err := pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM runs) + (SELECT count(*) FROM runtime_outbox)").Scan(&count); err != nil || count != 2 {
 			t.Fatalf("Migrate pass %d changed legacy row count: %d, %v", i+1, count, err)
 		}
-		// Finance adds v23; retain every Coding migration and legacy row check.
-		got := ledger(23)
+		// Workspace adds v24; retain every Coding/Finance migration and legacy row check.
+		got := ledger(24)
 		if i == 0 {
 			upgraded = got
 		} else if got != upgraded {
-			t.Fatal("reapplying migrations changed the v23 ledger")
+			t.Fatal("reapplying migrations changed the v24 ledger")
 		}
 	}
 }
