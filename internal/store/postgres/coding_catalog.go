@@ -6,27 +6,28 @@ import (
 	"strings"
 )
 
+type factCatalogColumn struct{ name, typ, defaultExpr string }
+type factCatalogCheck struct {
+	name    string
+	allowed []string
+}
+type factCatalogKey struct{ name, kind, local, target, remote string }
+type factCatalogRelation struct {
+	table   string
+	columns []factCatalogColumn
+	checks  []factCatalogCheck
+	keys    []factCatalogKey
+}
+
 // verifyCodingStructure attests the v17-v22 immutable Coding facts after
 // migration, even when their migration ledger entries already exist. It
 // detects accidental/unauthorized DDL drift; a privileged DDL owner still
 // remains outside this runtime's trust boundary.
 func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
-	type column struct{ name, typ, defaultExpr string }
-	type check struct {
-		name    string
-		allowed []string
-	}
-	type key struct{ name, kind, local, target, remote string }
-	type relationSpec struct {
-		table   string
-		columns []column
-		checks  []check
-		keys    []key
-	}
-	specs := []relationSpec{
+	specs := []factCatalogRelation{
 		{
 			table: "runtime_coding_checkpoints",
-			columns: []column{
+			columns: []factCatalogColumn{
 				{"run_id", "uuid", ""},
 				{"tenant_id", "text", ""},
 				{"run_intent_id", "uuid", ""},
@@ -40,7 +41,7 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 				{"config_digest", "text", ""},
 				{"created_at", "timestamp with time zone", "clock_timestamp()"},
 			},
-			checks: []check{
+			checks: []factCatalogCheck{
 				{"runtime_coding_checkpoints_request_digest_check", []string{"request_digest~'^sha256:[0-9a-f]{64}$'"}},
 				{"runtime_coding_checkpoints_workflow_id_check", []string{"workflow_id='agent-run/v1/'||run_id"}},
 				{"runtime_coding_checkpoints_input_digest_check", []string{"input_digest~'^sha256:[0-9a-f]{64}$'"}},
@@ -50,7 +51,7 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 				}},
 				{"runtime_coding_checkpoints_config_digest_check", []string{"config_digest~'^sha256:[0-9a-f]{64}$'"}},
 			},
-			keys: []key{
+			keys: []factCatalogKey{
 				{"runtime_coding_checkpoints_pkey", "p", "run_id", "", ""},
 				{"runtime_coding_checkpoints_run_intent_id_key", "u", "run_intent_id", "", ""},
 				{"runtime_coding_checkpoints_turn_id_key", "u", "turn_id", "", ""},
@@ -61,15 +62,15 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 		},
 		{
 			table: "runtime_coding_cancel_requests",
-			columns: []column{
+			columns: []factCatalogColumn{
 				{"run_id", "uuid", ""},
 				{"request_id", "uuid", ""},
 				{"recorded_at", "timestamp with time zone", "clock_timestamp()"},
 			},
-			checks: []check{
+			checks: []factCatalogCheck{
 				{"runtime_coding_cancel_requests_request_id_check", []string{"request_id<>'00000000-0000-0000-0000-000000000000'"}},
 			},
-			keys: []key{
+			keys: []factCatalogKey{
 				{"runtime_coding_cancel_requests_pkey", "p", "run_id", "", ""},
 				// v19 intentionally replaces the v18 checkpoint FK: requests may
 				// precede the first checkpoint but must still bind a real Run.
@@ -78,49 +79,49 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 		},
 		{
 			table: "runtime_coding_model_receipts",
-			columns: []column{
+			columns: []factCatalogColumn{
 				{"run_id", "uuid", ""},
 				{"output_sha256", "text", ""},
 				{"output_tokens", "integer", ""},
 				{"recorded_at", "timestamp with time zone", "clock_timestamp()"},
 			},
-			checks: []check{
+			checks: []factCatalogCheck{
 				{"runtime_coding_model_receipts_output_sha256_check", []string{"output_sha256~'^[0-9a-f]{64}$'"}},
 				{"runtime_coding_model_receipts_output_tokens_check", []string{"output_tokens>=1ANDoutput_tokens<=24", "output_tokensBETWEEN1AND24"}},
 			},
-			keys: []key{
+			keys: []factCatalogKey{
 				{"runtime_coding_model_receipts_pkey", "p", "run_id", "", ""},
 				{"runtime_coding_model_receipts_run_id_fkey", "f", "run_id", "runtime_coding_checkpoints", "run_id"},
 			},
 		},
 		{
 			table: "runtime_coding_model_requests",
-			columns: []column{
+			columns: []factCatalogColumn{
 				{"run_id", "uuid", ""},
 				{"request_profile", "text", ""},
 				{"recorded_at", "timestamp with time zone", "clock_timestamp()"},
 			},
-			checks: []check{
+			checks: []factCatalogCheck{
 				{"runtime_coding_model_requests_request_profile_check", []string{"request_profile='fixed-greeting/v1'"}},
 			},
-			keys: []key{
+			keys: []factCatalogKey{
 				{"runtime_coding_model_requests_pkey", "p", "run_id", "", ""},
 				{"runtime_coding_model_requests_run_id_fkey", "f", "run_id", "runtime_coding_checkpoints", "run_id"},
 			},
 		},
 		{
 			table: "runtime_coding_issue_requests",
-			columns: []column{
+			columns: []factCatalogColumn{
 				{"run_id", "uuid", ""},
 				{"tool_execution_id", "uuid", ""},
 				{"issue_digest", "text", ""},
 				{"reserved_at", "timestamp with time zone", "clock_timestamp()"},
 			},
-			checks: []check{
+			checks: []factCatalogCheck{
 				{"runtime_coding_issue_requests_tool_execution_id_check", []string{"tool_execution_id<>'00000000-0000-0000-0000-000000000000'"}},
 				{"runtime_coding_issue_requests_issue_digest_check", []string{"issue_digest~'^sha256:[0-9a-f]{64}$'"}},
 			},
-			keys: []key{
+			keys: []factCatalogKey{
 				{"runtime_coding_issue_requests_pkey", "p", "run_id", "", ""},
 				{"runtime_coding_issue_requests_tool_execution_id_key", "u", "tool_execution_id", "", ""},
 				{"runtime_coding_issue_requests_run_id_issue_digest_key", "u", "run_id,issue_digest", "", ""},
@@ -129,21 +130,26 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 		},
 		{
 			table: "runtime_coding_issue_receipts",
-			columns: []column{
+			columns: []factCatalogColumn{
 				{"run_id", "uuid", ""},
 				{"issue_digest", "text", ""},
 				{"recorded_at", "timestamp with time zone", "clock_timestamp()"},
 			},
-			checks: []check{
+			checks: []factCatalogCheck{
 				{"runtime_coding_issue_receipts_issue_digest_check", []string{"issue_digest~'^sha256:[0-9a-f]{64}$'"}},
 			},
-			keys: []key{
+			keys: []factCatalogKey{
 				{"runtime_coding_issue_receipts_pkey", "p", "run_id", "", ""},
 				{"runtime_coding_issue_receipts_run_id_issue_digest_fkey", "f", "run_id,issue_digest", "runtime_coding_issue_requests", "run_id,issue_digest"},
 			},
 		},
 	}
+	return verifyFactCatalogStructure(ctx, db, "Coding", specs)
+}
 
+// verifyFactCatalogStructure reuses the existing Coding relation checks for
+// immutable fact tables. It attests structure, not authorization or DDL ownership.
+func verifyFactCatalogStructure(ctx context.Context, db harnessCatalogReader, domain string, specs []factCatalogRelation) error {
 	for _, spec := range specs {
 		var columnCount, checkCount, keyCount int
 		err := db.QueryRow(ctx, `SELECT
@@ -157,10 +163,10 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 			 WHERE c.conrelid=pg_catalog.to_regclass(pg_catalog.format('%I.%I',current_schema(),$1::text))
 			 AND c.contype IN ('p','u','f'))`, spec.table).Scan(&columnCount, &checkCount, &keyCount)
 		if err != nil {
-			return fmt.Errorf("verify Coding fact schema counts %s: %w", spec.table, err)
+			return fmt.Errorf("verify %s fact schema counts %s: %w", domain, spec.table, err)
 		}
 		if columnCount != len(spec.columns) || checkCount != len(spec.checks) || keyCount != len(spec.keys) {
-			return fmt.Errorf("Coding fact schema drift %s: columns=%d checks=%d keys=%d", spec.table, columnCount, checkCount, keyCount)
+			return fmt.Errorf("%s fact schema drift %s: columns=%d checks=%d keys=%d", domain, spec.table, columnCount, checkCount, keyCount)
 		}
 		for _, c := range spec.columns {
 			var valid bool
@@ -179,10 +185,10 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 					ELSE NOT a.atthasdef END)
 			)`, spec.table, c.name, c.typ, c.defaultExpr).Scan(&valid)
 			if err != nil {
-				return fmt.Errorf("verify Coding column %s.%s: %w", spec.table, c.name, err)
+				return fmt.Errorf("verify %s column %s.%s: %w", domain, spec.table, c.name, err)
 			}
 			if !valid {
-				return fmt.Errorf("Coding column drift: %s.%s", spec.table, c.name)
+				return fmt.Errorf("%s column drift: %s.%s", domain, spec.table, c.name)
 			}
 		}
 		// Match the complete normalized predicates instead of assuming a
@@ -195,10 +201,10 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 			  AND c.contype='c' AND c.convalidated
 			  AND NOT c.condeferrable AND NOT c.condeferred AND c.conislocal`, spec.table).Scan(&sources)
 		if err != nil {
-			return fmt.Errorf("read Coding CHECK catalog %s: %w", spec.table, err)
+			return fmt.Errorf("read %s CHECK catalog %s: %w", domain, spec.table, err)
 		}
 		if len(sources) != len(spec.checks) {
-			return fmt.Errorf("Coding CHECK catalog drift %s: count=%d", spec.table, len(sources))
+			return fmt.Errorf("%s CHECK catalog drift %s: count=%d", domain, spec.table, len(sources))
 		}
 		used := make([]bool, len(sources))
 		for _, c := range spec.checks {
@@ -220,7 +226,7 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 				}
 			}
 			if !found {
-				return fmt.Errorf("Coding CHECK drift: %s.%s", spec.table, c.name)
+				return fmt.Errorf("%s CHECK drift: %s.%s", domain, spec.table, c.name)
 			}
 		}
 		for _, k := range spec.keys {
@@ -280,10 +286,10 @@ func verifyCodingStructure(ctx context.Context, db harnessCatalogReader) error {
 				  ))
 			)`, spec.table, k.name, k.kind, k.local, k.target, k.remote).Scan(&valid)
 			if err != nil {
-				return fmt.Errorf("verify Coding key %s.%s: %w", spec.table, k.name, err)
+				return fmt.Errorf("verify %s key %s.%s: %w", domain, spec.table, k.name, err)
 			}
 			if !valid {
-				return fmt.Errorf("Coding key drift: %s.%s", spec.table, k.name)
+				return fmt.Errorf("%s key drift: %s.%s", domain, spec.table, k.name)
 			}
 		}
 	}
