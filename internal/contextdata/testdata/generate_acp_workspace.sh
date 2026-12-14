@@ -6,7 +6,7 @@ root="${1:?usage: bash generate_acp_workspace.sh ACP_CHECKOUT > acp_workspace.js
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/internal/workspace"
-for item in 'context_data.go 077815c95788e7310ac2313610c58d86fe02bf40' 'context_ref.go 14eb903de9d41ab027156c03d59a0f478011282e' 'manifest.go 30a52a5189e7873f142c9bb9db9b184ddb669d53'; do
+for item in 'context_data.go 077815c95788e7310ac2313610c58d86fe02bf40' 'context_ref.go 14eb903de9d41ab027156c03d59a0f478011282e' 'manifest.go 1475547e6d631119c630e5a1b53a791c028f0977'; do
   read -r file sha <<< "$item"
   cp "$root/internal/workspace/$file" "$tmp/internal/workspace/$file"
   test "$(git hash-object "$tmp/internal/workspace/$file")" = "$sha"
@@ -39,6 +39,11 @@ func main() {
         Name string
         Expected expected
         Raw, Reference, Inline []byte
+    }
+    // Invalid UTF-8 must be rejected rather than normalized into a different path.
+    invalid := workspace.Asset{Path:"reports/\xff.txt", Digest:fmt.Sprintf("sha256:%x", sha256.Sum256(nil))}
+    if wire, digest, err := workspace.CanonicalManifest([]workspace.Asset{invalid}); err != workspace.ErrInvalidManifest || wire != nil || digest != "" {
+        panic("ACP accepted invalid UTF-8 manifest path")
     }
     var out []fixture
     for _, c := range []struct{name, path string; raw []byte}{
