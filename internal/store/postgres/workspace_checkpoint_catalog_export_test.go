@@ -7,8 +7,8 @@ import (
 )
 
 // VerifyWorkspaceCheckpointFactCatalogForTest rehearses the existing
-// immutable fact trigger and structure attestation. It is not a production
-// startup gate or a database privilege attestation.
+// immutable fact trigger and structure attestation used at migration startup.
+// The test export does not attest database privileges.
 func VerifyWorkspaceCheckpointFactCatalogForTest(ctx context.Context, pool *pgxpool.Pool) error {
 	return verifyWorkspaceCheckpointCatalog(ctx, pool)
 }
