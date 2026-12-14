@@ -14,8 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// These tests deliberately rely on Store.Migrate instead of installing the
-// unregistered test DDL. No new migration version is allocated here.
+// These tests deliberately rely on Store.Migrate and the registered SQL,
+// never on a manually installed Workspace table.
 func TestWorkspaceCheckpointMigrationStartup(t *testing.T) {
 	ctx := context.Background()
 	ledger := func(t *testing.T, pool *pgxpool.Pool) (int, int) {
@@ -24,7 +24,7 @@ func TestWorkspaceCheckpointMigrationStartup(t *testing.T) {
 		if err := pool.QueryRow(ctx, "SELECT count(*), max(version), count(*) FILTER (WHERE version BETWEEN 1 AND 23) FROM runtime_schema_migrations").Scan(&count, &latest, &previous); err != nil {
 			t.Fatal(err)
 		}
-		if previous != 23 || latest <= 23 {
+		if previous != 23 || latest != 24 || count != 24 {
 			t.Fatalf("expected existing v1-v23 plus registered Workspace migration: count=%d max=%d previous=%d", count, latest, previous)
 		}
 		return count, latest
@@ -173,7 +173,7 @@ func TestWorkspaceCheckpointMigrationV23Upgrade(t *testing.T) {
 		}
 		var count, latest int
 		var actualLedger string
-		if err := pool.QueryRow(ctx, "SELECT count(*), max(version), jsonb_agg(to_jsonb(m) ORDER BY version)::text FROM runtime_schema_migrations m").Scan(&count, &latest, &actualLedger); err != nil || count != 24 || latest <= 23 {
+		if err := pool.QueryRow(ctx, "SELECT count(*), max(version), jsonb_agg(to_jsonb(m) ORDER BY version)::text FROM runtime_schema_migrations m").Scan(&count, &latest, &actualLedger); err != nil || count != 24 || latest != 24 {
 			t.Fatalf("expected one registered Workspace migration: count=%d max=%d err=%v", count, latest, err)
 		}
 		if pass == 0 {
