@@ -58,10 +58,13 @@ func TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead(t *testing.T
 		{"revoked_during_read", 403, 2, 1},
 		{"revision_changed", 403, 2, 1},
 		{"postflight_unavailable", 503, 2, 1},
+		{"role_denied_before", 503, 1, 0},
+		{"role_denied_after", 503, 1, 1},
+		{"role_denied_after_missing", 503, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now()
-			checks, reads := 0, 0
+			checks, reads, guards := 0, 0, 0
 			authority := failureGrantFunc(func(_ context.Context, gotPeer, delegation string, ref postgres.FailureObservationRef) (acphttp.FailureEvidenceGrant, error) {
 				checks++
 				if gotPeer != peer || delegation != "opaque-token" || ref.TenantID != "tenant-1" {
@@ -88,7 +91,7 @@ func TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead(t *testing.T
 					Outcome: audit.OutcomeFailed, Kind: audit.FailureModelRequest, OccurredAt: now.UTC(),
 					PolicyRevision: "original-policy", ArchivePayloadDigest: digest}
 				switch tc.name {
-				case "source_denied":
+				case "source_denied", "role_denied_after_missing":
 					return postgres.HistoricalFailureObservation{}, postgres.ErrFailureObservationDenied
 				case "source_wrong_scope":
 					o.Reference.RunID = "other"
@@ -97,7 +100,14 @@ func TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead(t *testing.T
 				}
 				return o, nil
 			})
-			h, err := acphttp.NewFailureEvidenceHandler(reader, authority, peer, "tenant-1")
+			guard := func(context.Context) error {
+				guards++
+				if tc.name == "role_denied_before" || (tc.name == "role_denied_after" || tc.name == "role_denied_after_missing") && guards == 2 {
+					return errors.New("internal-sensitive-error")
+				}
+				return nil
+			}
+			h, err := acphttp.NewFailureEvidenceHandler(reader, authority, guard, peer, "tenant-1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -130,8 +140,14 @@ func TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead(t *testing.T
 			}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, req)
-			if w.Code != tc.status || checks != tc.checks || reads != tc.reads {
-				t.Fatalf("status=%d checks=%d reads=%d; want %d/%d/%d", w.Code, checks, reads, tc.status, tc.checks, tc.reads)
+			wantGuards := 0
+			if tc.reads == 1 {
+				wantGuards = 2
+			} else if tc.name == "role_denied_before" {
+				wantGuards = 1
+			}
+			if w.Code != tc.status || checks != tc.checks || reads != tc.reads || guards != wantGuards {
+				t.Fatalf("status=%d checks=%d reads=%d guards=%d; want %d/%d/%d/%d", w.Code, checks, reads, guards, tc.status, tc.checks, tc.reads, wantGuards)
 			}
 			if strings.Contains(w.Body.String(), "opaque-token") || strings.Contains(w.Body.String(), "internal-sensitive-error") ||
 				w.Header().Get("Cache-Control") != "no-store" {
