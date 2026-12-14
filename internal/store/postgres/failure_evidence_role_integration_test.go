@@ -51,6 +51,23 @@ func TestFailureEvidenceRoleRejectsLivePrivilegeDrift(t *testing.T) {
 	})
 	exec("CREATE TABLE " + foreignTable + " (secret text)")
 	exec("GRANT USAGE ON SCHEMA " + foreignSchema + " TO " + role)
+	// The underscore in the old LIKE exclusions was a wildcard. These
+	// legal application schema names must never be treated as system schemas.
+	lookalikeToastName := "pgXtoast_" + roleName
+	lookalikeTempName := "pgXtemp_" + roleName
+	lookalikeToast := pgx.Identifier{lookalikeToastName}.Sanitize()
+	lookalikeTemp := pgx.Identifier{lookalikeTempName}.Sanitize()
+	lookalikeTable := pgx.Identifier{lookalikeToastName, "unrelated_business"}.Sanitize()
+	exec("CREATE SCHEMA " + lookalikeToast)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DROP SCHEMA "+lookalikeToast+" CASCADE")
+	})
+	exec("CREATE SCHEMA " + lookalikeTemp)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DROP SCHEMA "+lookalikeTemp+" CASCADE")
+	})
+	exec("CREATE TABLE " + lookalikeTable + " (secret text)")
+	exec("GRANT USAGE ON SCHEMA " + lookalikeToast + " TO " + role)
 	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +93,9 @@ func TestFailureEvidenceRoleRejectsLivePrivilegeDrift(t *testing.T) {
 		{"foreign_schema_select", "GRANT SELECT ON " + foreignTable + " TO " + role, "REVOKE SELECT ON " + foreignTable + " FROM " + role},
 		{"foreign_schema_column_select", "GRANT SELECT (secret) ON " + foreignTable + " TO " + role, "REVOKE SELECT (secret) ON " + foreignTable + " FROM " + role},
 		{"foreign_schema_create", "GRANT CREATE ON SCHEMA " + foreignSchema + " TO " + role, "REVOKE CREATE ON SCHEMA " + foreignSchema + " FROM " + role},
+		{"lookalike_toast_select", "GRANT SELECT ON " + lookalikeTable + " TO " + role, "REVOKE SELECT ON " + lookalikeTable + " FROM " + role},
+		{"lookalike_toast_column_select", "GRANT SELECT (secret) ON " + lookalikeTable + " TO " + role, "REVOKE SELECT (secret) ON " + lookalikeTable + " FROM " + role},
+		{"lookalike_temp_create", "GRANT CREATE ON SCHEMA " + lookalikeTemp + " TO " + role, "REVOKE CREATE ON SCHEMA " + lookalikeTemp + " FROM " + role},
 		{"extra_table_select", "GRANT SELECT ON " + qualified("runtime_outbox") + " TO " + role, "REVOKE SELECT ON " + qualified("runtime_outbox") + " FROM " + role},
 		{"column_update", "GRANT UPDATE (status) ON " + qualified("runs") + " TO " + role, "REVOKE UPDATE (status) ON " + qualified("runs") + " FROM " + role},
 		{"audit_select_revoked", "REVOKE SELECT ON " + qualified("runtime_security_audit_events") + " FROM " + role, "GRANT SELECT ON " + qualified("runtime_security_audit_events") + " TO " + role},

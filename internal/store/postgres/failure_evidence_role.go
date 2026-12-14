@@ -55,8 +55,7 @@ func (s *Store) VerifyFailureEvidenceReadOnlyRole(ctx context.Context) error {
 				SELECT 1 FROM pg_catalog.pg_namespace n
 				WHERE n.nspname<>$1
 				  AND n.nspname NOT IN ('pg_catalog','information_schema')
-				  AND n.nspname NOT LIKE 'pg_toast%'
-				  AND n.nspname NOT LIKE 'pg_temp_%'
+				  AND n.nspname !~ '^pg_(toast($|_temp_[0-9]+$)|temp_[0-9]+$)'
 				  AND pg_catalog.has_schema_privilege(current_user,n.oid,'CREATE')
 			)
 			AND NOT EXISTS (
@@ -64,8 +63,7 @@ func (s *Store) VerifyFailureEvidenceReadOnlyRole(ctx context.Context) error {
 				JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 				WHERE n.nspname<>$1
 				  AND n.nspname NOT IN ('pg_catalog','information_schema')
-				  AND n.nspname NOT LIKE 'pg_toast%'
-				  AND n.nspname NOT LIKE 'pg_temp_%'
+				  AND n.nspname !~ '^pg_(toast($|_temp_[0-9]+$)|temp_[0-9]+$)'
 				  AND c.relkind IN ('r','p','v','m','f')
 				  AND (pg_catalog.has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
 				    OR pg_catalog.has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
