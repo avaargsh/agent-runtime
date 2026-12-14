@@ -164,6 +164,20 @@ jobs:
           if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift' "$log"; then
             exit 1
           fi
+      - name: Require registered Workspace checkpoint startup and restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-checkpoint-migration.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointMigrationStartup$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointMigrationStartup (' "$log"
+          for leaf in fresh_startup_restart_preserves_fact restart_rejects_disabled_trigger restart_rejects_missing_relation restart_rejects_nullable_checkpoint; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointMigrationStartup/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointMigrationStartup' "$log"; then
+            exit 1
+          fi
       - name: Require Workspace checkpoint immutable catalog rehearsal
         shell: bash
         run: |
