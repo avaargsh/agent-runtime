@@ -20,9 +20,9 @@ var ErrFailureObservationDenied = errors.New("historical failure observation una
 // authorization, and the caller must obtain them from verified scope.
 type FailureObservationRef struct {
 	TenantID, ProjectID, SubjectID string
-	RunIntentID, RequestDigest    string
-	RunID, AttemptID, TurnID      string
-	EventID                      string
+	RunIntentID, RequestDigest     string
+	RunID, AttemptID, TurnID       string
+	EventID                        string
 }
 
 // HistoricalFailureObservation is an internal forensic projection only.
