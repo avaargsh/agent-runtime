@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce synthetic fixtures using exact ACP #249 source blobs, without
+# Reproduce synthetic fixtures using ACP #249 at 81eb4c2841f1685bd02cfce0dadaad69713c50ca, without
 # importing another repository's internal package into Runtime production code.
 set -euo pipefail
 root="${1:?usage: bash generate_acp_workspace.sh ACP_CHECKOUT > acp_workspace.json}"
@@ -40,10 +40,14 @@ func main() {
         Expected expected
         Raw, Reference, Inline []byte
     }
-    // Invalid UTF-8 must be rejected rather than normalized into a different path.
-    invalid := workspace.Asset{Path:"reports/\xff.txt", Digest:fmt.Sprintf("sha256:%x", sha256.Sum256(nil))}
-    if wire, digest, err := workspace.CanonicalManifest([]workspace.Asset{invalid}); err != workspace.ErrInvalidManifest || wire != nil || digest != "" {
-        panic("ACP accepted invalid UTF-8 manifest path")
+    // Reject producer revisions that silently normalize invalid UTF-8 paths.
+    // This check deliberately emits no fixture for invalid input.
+    for _, bad := range []string{"reports/\xff.txt", "reports/\xfe.txt", "reports/\xe4\xb8.txt"} {
+        asset := workspace.Asset{Path:bad, Digest:fmt.Sprintf("sha256:%x", sha256.Sum256(nil))}
+        wire, digest, err := workspace.CanonicalManifest([]workspace.Asset{asset})
+        if err != workspace.ErrInvalidManifest || wire != nil || digest != "" {
+            panic(fmt.Sprintf("producer accepted invalid UTF-8 path %q", bad))
+        }
     }
     var out []fixture
     for _, c := range []struct{name, path string; raw []byte}{
