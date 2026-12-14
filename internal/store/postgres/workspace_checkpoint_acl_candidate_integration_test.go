@@ -16,7 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Test only: exercise real LOGIN roles against the proposed relation.
+// Test only: exercise real LOGIN roles against the registered relation.
 // The writer grant covers this fact table, not the other Run locks needed
 // by the Store API. Neither ACL establishes remote content authorization.
 func TestWorkspaceCheckpointACLCandidate(t *testing.T) {
@@ -26,12 +26,8 @@ func TestWorkspaceCheckpointACLCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ddl, err := os.ReadFile("testdata/workspace_checkpoint_schema_candidate.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
+	if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err != nil {
+		t.Fatalf("registered Workspace schema failed attestation: %v", err)
 	}
 	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
 	table := pgx.Identifier{schema, "runtime_workspace_checkpoints"}.Sanitize()
