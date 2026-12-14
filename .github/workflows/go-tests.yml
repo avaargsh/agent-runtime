@@ -164,6 +164,17 @@ jobs:
           if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift' "$log"; then
             exit 1
           fi
+      - name: Require real v23 Workspace migration upgrade preservation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-v23-upgrade.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointMigrationV23Upgrade$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointMigrationV23Upgrade (' "$log"
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointMigrationV23Upgrade' "$log"; then
+            exit 1
+          fi
       - name: Require registered Workspace checkpoint startup and restart
         shell: bash
         run: |
