@@ -47,11 +47,11 @@ type FailureEvidenceAuthority interface {
 
 // NewFailureEvidenceHandler is an opt-in read-only handler, not a listener.
 // Deployment must supply a real current authority adapter, dedicated restricted
-// reader and TLS 1.3 RequireAndVerifyClientCert listener. It is not mounted by
+// reader, mandatory live database role guard and TLS 1.3 RequireAndVerifyClientCert listener. It is not mounted by
 // existing Runtime servers. A second check limits stale-grant exposure but
 // does not provide atomic cross-service revocation or effect reconciliation.
-func NewFailureEvidenceHandler(reader FailureEvidenceReader, authority FailureEvidenceAuthority, peer, tenant string) (http.Handler, error) {
-	if missingFailureEvidenceDependency(reader) || missingFailureEvidenceDependency(authority) ||
+func NewFailureEvidenceHandler(reader FailureEvidenceReader, authority FailureEvidenceAuthority, readGuard func(context.Context) error, peer, tenant string) (http.Handler, error) {
+	if missingFailureEvidenceDependency(reader) || missingFailureEvidenceDependency(authority) || readGuard == nil ||
 		!validWorkloadIdentity(peer) || !failureEvidenceIdentifier(tenant, 255) {
 		return nil, errors.New("invalid failure evidence trust configuration")
 	}
@@ -84,7 +84,17 @@ func NewFailureEvidenceHandler(reader FailureEvidenceReader, authority FailureEv
 			return
 		}
 
+		if readGuard(ctx) != nil || ctx.Err() != nil {
+			writeError(w, http.StatusServiceUnavailable, "FAILURE_EVIDENCE_UNAVAILABLE")
+			return
+		}
 		observation, err := reader.ReadHistoricalFailureObservation(ctx, ref)
+		// Recheck role even for missing/denied archive reads. Do not leak
+		// existence information from a read made under drifted privileges.
+		if readGuard(ctx) != nil || ctx.Err() != nil {
+			writeError(w, http.StatusServiceUnavailable, "FAILURE_EVIDENCE_UNAVAILABLE")
+			return
+		}
 		if errors.Is(err, postgres.ErrFailureObservationDenied) {
 			writeError(w, http.StatusForbidden, "FAILURE_EVIDENCE_DENIED")
 			return
