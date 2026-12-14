@@ -26,6 +26,14 @@ func TestWorkspaceCheckpointCatalogCandidate(t *testing.T) {
 		{"truncate_origin_only", "ALTER TABLE runtime_workspace_checkpoints ENABLE TRIGGER runtime_workspace_checkpoint_no_truncate"},
 		{"mutation_dropped", "DROP TRIGGER runtime_workspace_checkpoint_no_mutation ON runtime_workspace_checkpoints"},
 		{"function_replaced", "CREATE OR REPLACE FUNCTION reject_runtime_decision_checkpoint_mutation() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END;'"},
+		{"column_nullable", "ALTER TABLE runtime_workspace_checkpoints ALTER COLUMN checkpoint DROP NOT NULL"},
+		{"column_wrong_type", "ALTER TABLE runtime_workspace_checkpoints ALTER COLUMN checkpoint TYPE text USING encode(checkpoint, 'hex')"},
+		{"column_default", "ALTER TABLE runtime_workspace_checkpoints ALTER COLUMN checkpoint SET DEFAULT decode('00', 'hex')"},
+		{"column_extra", "ALTER TABLE runtime_workspace_checkpoints ADD COLUMN extra text"},
+		{"check_weakened", "ALTER TABLE runtime_workspace_checkpoints DROP CONSTRAINT runtime_workspace_checkpoints_checkpoint_check, ADD CONSTRAINT runtime_workspace_checkpoints_checkpoint_check CHECK (TRUE)"},
+		{"primary_key_missing", "ALTER TABLE runtime_workspace_checkpoints DROP CONSTRAINT runtime_workspace_checkpoints_pkey"},
+		{"foreign_key_missing", "ALTER TABLE runtime_workspace_checkpoints DROP CONSTRAINT runtime_workspace_checkpoints_turn_id_fkey"},
+		{"foreign_key_cascade", "ALTER TABLE runtime_workspace_checkpoints DROP CONSTRAINT runtime_workspace_checkpoints_turn_id_fkey, ADD CONSTRAINT runtime_workspace_checkpoints_turn_id_fkey FOREIGN KEY (turn_id) REFERENCES runtime_decision_turns(turn_id) ON DELETE CASCADE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool, _ := newTestStore(t)
@@ -48,7 +56,7 @@ func TestWorkspaceCheckpointCatalogCandidate(t *testing.T) {
 					t.Fatalf("inject catalog drift: %v", err)
 				}
 				if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err == nil {
-					t.Fatal("immutable fact catalog drift was accepted")
+					t.Fatal("Workspace checkpoint catalog drift was accepted")
 				}
 			}
 			if err := pool.QueryRow(ctx, "SELECT max(version) FROM runtime_schema_migrations").Scan(&after); err != nil || before != after {
