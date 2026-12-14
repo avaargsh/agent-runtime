@@ -39,6 +39,19 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run tests with race detector
         run: go test -race -count=1 ./...
+      - name: Require Failure Evidence handler grant and role checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/failure-evidence-handler.log"
+          go test -race -count=1 -v -run '^TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead$' ./internal/acphttp | tee "$log"
+          grep -Fq -- '--- PASS: TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead (' "$log"
+          for leaf in allowed no_tls expired_peer no_delegation duplicate_delegation duplicate_field tenant_override bad_selector denied grant_wrong_scope grant_expired authority_unavailable source_denied source_wrong_scope source_wrong_outcome revoked_during_read revision_changed postflight_unavailable role_denied_before role_denied_after role_denied_after_missing; do
+            grep -Fq -- "--- PASS: TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead' "$log"; then
+            exit 1
+          fi
       - name: Vet
         run: go vet ./...
       - name: Scan Go source for known vulnerabilities
@@ -136,6 +149,24 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run PostgreSQL integration tests
         run: go test -race -count=1 ./internal/store/postgres/...
+      - name: Require real Failure Evidence archive and privilege drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/failure-evidence-postgres.log"
+          go test -race -count=1 -v -run '^(TestHistoricalFailureObservationExactArchiveBinding|TestFailureEvidenceRoleRejectsLivePrivilegeDrift)$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestHistoricalFailureObservationExactArchiveBinding (' "$log"
+          for leaf in tenant project subject intent request run attempt turn event malformed wrong-outcome wrong-type wrong-actor wrong-policy; do
+            grep -Fq -- "--- PASS: TestHistoricalFailureObservationExactArchiveBinding/$leaf (" "$log"
+          done
+          grep -Fq -- '--- PASS: TestFailureEvidenceRoleRejectsLivePrivilegeDrift (' "$log"
+          for leaf in foreign_schema_select foreign_schema_column_select foreign_schema_create extra_table_select column_update audit_select_revoked; do
+            grep -Fq -- "--- PASS: TestFailureEvidenceRoleRejectsLivePrivilegeDrift/$leaf (" "$log"
+          done
+          if grep -Eq -- '--- SKIP: (TestHistoricalFailureObservationExactArchiveBinding|TestFailureEvidenceRoleRejectsLivePrivilegeDrift)' "$log"; then
+            exit 1
+          fi
       - name: Require real restricted Workspace Store transactions
         shell: bash
         run: |
