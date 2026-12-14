@@ -12,3 +12,10 @@ import (
 func VerifyWorkspaceCheckpointFactCatalogForTest(ctx context.Context, pool *pgxpool.Pool) error {
 	return verifyWorkspaceCheckpointCatalog(ctx, pool)
 }
+
+// VerifyWorkspaceCheckpointReadOnlyRoleForTest exercises the existing
+// relation-scoped read-only role verifier. This is not a production listener
+// or a writer/Store transaction privilege attestation.
+func VerifyWorkspaceCheckpointReadOnlyRoleForTest(ctx context.Context, pool *pgxpool.Pool) bool {
+	return New(pool).verifyAuthorityReadOnlyRole(ctx, []string{"runtime_workspace_checkpoints"})
+}
