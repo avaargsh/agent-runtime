@@ -543,6 +543,27 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := verifyCircuitBreakerTransitionCatalog(ctx, tx); err != nil {
 		return err
 	}
+	var v23Applied bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 23)",
+	).Scan(&v23Applied); err != nil {
+		return fmt.Errorf("read Runtime start profile migration ledger: %w", err)
+	}
+	if !v23Applied {
+		script, err := migrationFiles.ReadFile("migrations/0023_runtime_start_profile.up.sql")
+		if err != nil {
+			return fmt.Errorf("read Runtime start profile migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply Runtime start profile migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (23)"); err != nil {
+			return fmt.Errorf("record Runtime start profile migration: %w", err)
+		}
+	}
+	if err := verifyRuntimeStartProfileCatalog(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit schema migration: %w", err)
 	}
