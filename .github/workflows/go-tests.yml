@@ -150,6 +150,20 @@ jobs:
           if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointACLCandidate' "$log"; then
             exit 1
           fi
+      - name: Require Workspace foreign key internal trigger attestation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-checkpoint-fk.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift (' "$log"
+          for leaf in child_insert_disabled child_update_replica_only parent_delete_disabled parent_update_disabled; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift' "$log"; then
+            exit 1
+          fi
       - name: Require Workspace checkpoint immutable catalog rehearsal
         shell: bash
         run: |
