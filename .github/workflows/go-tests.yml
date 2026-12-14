@@ -15,8 +15,9 @@ env:
   GOTOOLCHAIN: local
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  # Preserve main verification evidence, including pending runs, and isolate manual runs.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && format('run-{0}', github.run_id) || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -54,7 +55,7 @@ jobs:
           for scope in source tests; do
             args=()
             if [[ "$scope" == tests ]]; then args=(-test); fi
-            "$GOBIN/govulncheck" "${args[@]}" -show verbose -db https://vuln.go.dev ./... | tee "$RUNNER_TEMP/govulncheck-$scope.log"
+            "$GOBIN/govulncheck" "${args[@]}" -show verbose -db https://vuln.go.dev ./... 2>&1 | tee "$RUNNER_TEMP/govulncheck-$scope.log"
             if grep -Eq '^Vulnerability #[0-9]+:' "$RUNNER_TEMP/govulncheck-$scope.log"; then
               echo 'scan reported a vulnerability record, including module-only findings; fail closed' >&2
               exit 1
