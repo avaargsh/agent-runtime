@@ -399,6 +399,75 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		return tx.Commit(ctx)
 	}
 	current, currentRecord := scoped(t, 5)
+	t.Run("repository_commit_failure_retry", func(t *testing.T) {
+		// Inject a real deferred failure into the actual Store-owned
+		// transaction, rather than only the test-local persist helper.
+		if _, err := pool.Exec(ctx, `CREATE FUNCTION test_workspace_checkpoint_commit_failure()
+			RETURNS trigger LANGUAGE plpgsql AS $checkpoint_fault$
+			BEGIN
+				RAISE EXCEPTION 'test checkpoint commit fault' USING ERRCODE = '23514';
+			END;
+			$checkpoint_fault$`); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := pool.Exec(ctx, "DROP FUNCTION test_workspace_checkpoint_commit_failure()"); err != nil {
+				t.Error(err)
+			}
+		}()
+		if _, err := pool.Exec(ctx, `CREATE CONSTRAINT TRIGGER test_workspace_checkpoint_commit_fault
+			AFTER INSERT ON runtime_workspace_checkpoints
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+			EXECUTE FUNCTION test_workspace_checkpoint_commit_failure()`); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := pool.Exec(ctx, "DROP TRIGGER IF EXISTS test_workspace_checkpoint_commit_fault ON runtime_workspace_checkpoints"); err != nil {
+				t.Error(err)
+			}
+		}()
+		// Independently demonstrate that the fault fires at COMMIT,
+		// not at the INSERT statement.
+		tx, err := reader.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, "INSERT INTO runtime_workspace_checkpoints (turn_id, checkpoint) VALUES ($1::uuid, $2)", current.Security.TurnID(), currentRecord); err != nil {
+			t.Fatalf("fault fired before commit: %v", err)
+		}
+		var pgErr *pgconn.PgError
+		if err := tx.Commit(ctx); !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Fatalf("expected deferred check violation: %v", err)
+		}
+		if err := store.SaveWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, newExpected, newReference, newInline); !errors.Is(err, run.ErrRepositoryUnavailable) {
+			t.Fatalf("Store incorrectly accepted failed commit: %v", err)
+		}
+		var count int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM runtime_workspace_checkpoints WHERE turn_id=$1::uuid", current.Security.TurnID()).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("failed Store commit retained checkpoint: %d %v", count, err)
+		}
+		got, err := postgres.New(reader).RecoverWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, newExpected, newReference, newInline)
+		if err != contextdata.ErrInvalidWorkspaceContext || got.Content() != nil || got.ReferenceDigest() != "" {
+			t.Fatalf("failed Store commit exposed content: %v", err)
+		}
+		if _, err := pool.Exec(ctx, "DROP TRIGGER test_workspace_checkpoint_commit_fault ON runtime_workspace_checkpoints"); err != nil {
+			t.Fatal(err)
+		}
+		// A different valid observation can win after a proven rollback.
+		if err := store.SaveWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, expected, reference, inline); err != nil {
+			t.Fatalf("Store retry after rollback: %v", err)
+		}
+		assertRecord(t, current.Security.TurnID(), currentRecord)
+		got, err = postgres.New(reader).RecoverWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, expected, reference, inline)
+		if err != nil || !bytes.Equal(got.Content(), raw) {
+			t.Fatalf("committed retry did not recover: %v", err)
+		}
+		if err := store.SaveWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, newExpected, newReference, newInline); err != contextdata.ErrInvalidWorkspaceContext {
+			t.Fatalf("failed original observation replaced committed retry: %v", err)
+		}
+		assertRecord(t, current.Security.TurnID(), currentRecord)
+	})
 	t.Run("repository_save_recover", func(t *testing.T) {
 		for i := 0; i < 2; i++ {
 			if err := store.SaveWorkspaceCheckpoint(ctx, current, prepared.ExecutionID, expected, reference, inline); err != nil {
