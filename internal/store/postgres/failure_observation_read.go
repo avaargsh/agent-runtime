@@ -65,6 +65,14 @@ func (ref FailureObservationRef) valid() bool {
 	return true
 }
 
+// Validate checks selector shape only; it conveys no authorization.
+func (ref FailureObservationRef) Validate() error {
+	if !ref.valid() {
+		return ErrFailureObservationDenied
+	}
+	return nil
+}
+
 // ReadHistoricalFailureObservation binds an exact archived observation to the
 // immutable accepted principal and persisted Attempt/Turn in one MVCC read.
 // Historical turns remain inspectable; this is not current grant validation,
