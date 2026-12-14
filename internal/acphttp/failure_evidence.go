@@ -129,7 +129,7 @@ func NewFailureEvidenceHandler(reader FailureEvidenceReader, authority FailureEv
 			"outcome": observation.Outcome, "kind": observation.Kind,
 			"occurred_at": observation.OccurredAt.UTC(), "policy_revision": observation.PolicyRevision,
 			"archive_payload_digest": observation.ArchivePayloadDigest,
-			"effect_disposition": "NOT_ATTESTED",
+			"effect_disposition":     "NOT_ATTESTED",
 		})
 	}), nil
 }

@@ -37,7 +37,7 @@ func TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead(t *testing.T
 		`","request_digest":"` + digest + `","run_id":"` + id + `","attempt_id":"` + id +
 		`","turn_id":"` + id + `","event_id":"event-1"}`
 	for _, tc := range []struct {
-		name                 string
+		name                  string
 		status, checks, reads int
 	}{
 		{"allowed", 200, 2, 1},
