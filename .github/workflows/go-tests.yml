@@ -144,7 +144,7 @@ jobs:
           log="$RUNNER_TEMP/workspace-checkpoint-acl.log"
           go test -race -count=1 -v -run '^TestWorkspaceCheckpointACLCandidate$' ./internal/store/postgres | tee "$log"
           grep -Fq -- '--- PASS: TestWorkspaceCheckpointACLCandidate (' "$log"
-          for leaf in writer_insert_replay reader_select reader_insert_denied writer_update_denied writer_delete_denied writer_truncate_denied writer_ddl_denied reader_update_denied record_unchanged; do
+          for leaf in writer_insert_replay reader_select reader_insert_denied writer_update_denied writer_delete_denied writer_truncate_denied writer_ddl_denied reader_update_denied record_unchanged reader_startup_attested reader_column_update_drift reader_membership_drift reader_search_path_drift reader_startup_restored; do
             grep -Fq -- "--- PASS: TestWorkspaceCheckpointACLCandidate/$leaf (" "$log"
           done
           if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointACLCandidate' "$log"; then
