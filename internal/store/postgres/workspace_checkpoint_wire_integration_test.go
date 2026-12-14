@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
@@ -21,7 +20,7 @@ import (
 )
 
 // Exercise the exact wire representation and Store API against the same
-// unregistered DDL as the Catalog and ACL rehearsals, in an isolated schema.
+// registered schema as the Catalog and ACL rehearsals, in an isolated schema.
 func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	pool, store := newTestStore(t)
 	ctx := context.Background()
@@ -63,15 +62,8 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 	if err := contextdata.ValidateWorkspaceCheckpointRecord(record); err != nil {
 		t.Fatal(err)
 	}
-	ddl, err := os.ReadFile("testdata/workspace_checkpoint_schema_candidate.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
-	}
 	if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err != nil {
-		t.Fatalf("candidate schema failed catalog attestation before Store rehearsal: %v", err)
+		t.Fatalf("registered schema failed catalog attestation before Store rehearsal: %v", err)
 	}
 	// Commit through a separate pool and then close it to ensure the read is
 	// not a same-connection or in-memory replay.
