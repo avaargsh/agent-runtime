@@ -10,7 +10,9 @@ var ErrFailureEvidenceDBRoleNotReadOnly = errors.New("failure evidence database 
 // VerifyFailureEvidenceReadOnlyRole checks the live role; it rejects unless the current
 // database identity can SELECT the exact authority relations and cannot
 // mutate them, create objects in the schema/database, or elevate through role
-// membership. default_transaction_read_only is defense in depth, not the
+// membership. It also rejects effective application-relation privileges and
+// CREATE in other non-system schemas. This is not a complete routine or
+// sequence privilege attestation. default_transaction_read_only is defense in depth, not the
 // authorization boundary.
 func (s *Store) VerifyFailureEvidenceReadOnlyRole(ctx context.Context) error {
 	if s == nil || s.pool == nil || ctx == nil {
@@ -49,6 +51,25 @@ func (s *Store) VerifyFailureEvidenceReadOnlyRole(ctx context.Context) error {
 			AND current_setting('default_transaction_read_only')='on'
 			AND NOT has_schema_privilege(current_user,$1,'CREATE')
 			AND NOT has_database_privilege(current_user,current_database(),'CREATE')
+			AND NOT EXISTS (
+				SELECT 1 FROM pg_catalog.pg_namespace n
+				WHERE n.nspname<>$1
+				  AND n.nspname NOT IN ('pg_catalog','information_schema')
+				  AND n.nspname NOT LIKE 'pg_toast%'
+				  AND n.nspname NOT LIKE 'pg_temp_%'
+				  AND pg_catalog.has_schema_privilege(current_user,n.oid,'CREATE')
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM pg_catalog.pg_class c
+				JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+				WHERE n.nspname<>$1
+				  AND n.nspname NOT IN ('pg_catalog','information_schema')
+				  AND n.nspname NOT LIKE 'pg_toast%'
+				  AND n.nspname NOT LIKE 'pg_temp_%'
+				  AND c.relkind IN ('r','p','v','m','f')
+				  AND (pg_catalog.has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+				    OR pg_catalog.has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
+			)
 			AND NOT EXISTS (
 				SELECT 1 FROM pg_catalog.pg_class c
 				JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
