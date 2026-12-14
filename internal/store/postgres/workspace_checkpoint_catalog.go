@@ -2,9 +2,9 @@ package postgres
 
 import "context"
 
-// verifyWorkspaceCheckpointCatalog is a candidate attestor, not yet wired
-// to startup or a registered migration. Reuse the immutable fact trigger
-// verifier and the same structural checks used for Coding facts.
+// verifyWorkspaceCheckpointCatalog attests the registered immutable fact at
+// migration startup, including already-applied databases. Reuse the same
+// structural checks as Coding facts; this is not an authorization check.
 func verifyWorkspaceCheckpointCatalog(ctx context.Context, db harnessCatalogReader) error {
 	if err := verifyDecisionFactCatalog(ctx, db, "runtime_workspace_checkpoints", "runtime_workspace_checkpoint"); err != nil {
 		return err
