@@ -2,20 +2,15 @@ package postgres_test
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 )
 
-// This rehearsal is intentionally outside the migration ledger. It tests
-// the existing immutable fact attestor against the proposed Workspace DDL.
+// Exercise the registered Workspace schema and its immutable fact attestor
+// against deliberately drifted relations in disposable schemas.
 func TestWorkspaceCheckpointCatalogCandidate(t *testing.T) {
-	ddl, err := os.ReadFile("testdata/workspace_checkpoint_schema_candidate.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name  string
 		drift string
@@ -43,12 +38,6 @@ func TestWorkspaceCheckpointCatalogCandidate(t *testing.T) {
 			if err := pool.QueryRow(ctx, "SELECT max(version) FROM runtime_schema_migrations").Scan(&before); err != nil {
 				t.Fatal(err)
 			}
-			if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err == nil {
-				t.Fatal("missing relation was accepted")
-			}
-			if _, err := pool.Exec(ctx, string(ddl)); err != nil {
-				t.Fatalf("install candidate in isolated schema: %v", err)
-			}
 			if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err != nil {
 				t.Fatalf("intact candidate denied: %v", err)
 			}
@@ -59,6 +48,12 @@ func TestWorkspaceCheckpointCatalogCandidate(t *testing.T) {
 				if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err == nil {
 					t.Fatal("Workspace checkpoint catalog drift was accepted")
 				}
+			}
+			if _, err := pool.Exec(ctx, "DROP TABLE runtime_workspace_checkpoints"); err != nil {
+				t.Fatal(err)
+			}
+			if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err == nil {
+				t.Fatal("missing relation was accepted")
 			}
 			if err := pool.QueryRow(ctx, "SELECT max(version) FROM runtime_schema_migrations").Scan(&after); err != nil || before != after {
 				t.Fatalf("rehearsal changed migration ledger: %d -> %d (%v)", before, after, err)
@@ -82,20 +77,13 @@ func TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pool, _ := newTestStore(t)
 			ctx := context.Background()
-			candidate, err := os.ReadFile("testdata/workspace_checkpoint_schema_candidate.sql")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := pool.Exec(ctx, string(candidate)); err != nil {
-				t.Fatal(err)
-			}
 			if err := postgres.VerifyWorkspaceCheckpointFactCatalogForTest(ctx, pool); err != nil {
 				t.Fatalf("intact catalog rejected: %v", err)
 			}
 			// The fixture uses a disposable schema and a privileged test
 			// database role. Never disable triggers in a deployed database.
 			var ddl string
-			err = pool.QueryRow(ctx, `SELECT pg_catalog.format('ALTER TABLE %I.%I %s TRIGGER %I', ns.nspname, rel.relname, $5::text, tg.tgname)
+			err := pool.QueryRow(ctx, `SELECT pg_catalog.format('ALTER TABLE %I.%I %s TRIGGER %I', ns.nspname, rel.relname, $5::text, tg.tgname)
 				FROM pg_catalog.pg_constraint c
 				JOIN pg_catalog.pg_trigger tg ON tg.tgconstraint=c.oid
 				JOIN pg_catalog.pg_class rel ON rel.oid=tg.tgrelid
