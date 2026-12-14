@@ -77,6 +77,31 @@ jobs:
           gofmt -d cmd internal
           gofmt -l cmd internal
           test -z "$(gofmt -l cmd internal)"
+      - name: Checkout exact ACP Workspace producer
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: avaargsh/agent-control-panel
+          ref: 81eb4c2841f1685bd02cfce0dadaad69713c50ca
+          path: .external-acp-workspace
+          persist-credentials: false
+      - name: Require reproducible ACP Workspace producer and Runtime consumer contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .external-acp-workspace rev-parse HEAD)" = "81eb4c2841f1685bd02cfce0dadaad69713c50ca"
+          generated="$RUNNER_TEMP/acp-workspace-generated.json"
+          bash internal/contextdata/testdata/generate_acp_workspace.sh .external-acp-workspace > "$generated"
+          cmp "$generated" internal/contextdata/testdata/acp_workspace.json
+          log="$RUNNER_TEMP/acp-workspace-consumer.log"
+          go test -race -count=1 -v -run '^TestACPWorkspaceProducerFixtures$' ./internal/contextdata | tee "$log"
+          grep -Fq -- '--- PASS: TestACPWorkspaceProducerFixtures (' "$log"
+          for leaf in escaped_utf8 nil_empty allocated_empty binary; do
+            grep -Fq -- "--- PASS: TestACPWorkspaceProducerFixtures/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestACPWorkspaceProducerFixtures' "$log"; then
+            exit 1
+          fi
+          echo 'ACP_WORKSPACE_PRODUCER_CONTRACT_PASS: pinned blobs, exact fixture bytes, four consumer cases'
 
   postgres-integration:
     runs-on: ubuntu-latest
@@ -119,7 +144,7 @@ jobs:
           log="$RUNNER_TEMP/workspace-checkpoint-pg.log"
           go test -race -count=1 -v -run '^TestWorkspaceCheckpointPostgresWireRoundTrip$' ./internal/store/postgres | tee "$log"
           grep -Fq -- '--- PASS: TestWorkspaceCheckpointPostgresWireRoundTrip (' "$log"
-          for leaf in bytea_exact_reopen jsonb_text_not_canonical stale_observation_denied identical_replay conflicting_replay concurrent_replay update_denied delete_denied truncate_denied one_unchanged_record first_write_same first_write_conflict commit_failure_retry scope_current scope_stale_turn scope_mismatch scope_mismatch/tenant scope_mismatch/subject scope_mismatch/actor scope_mismatch/agent scope_mismatch/release scope_mismatch/session scope_mismatch/attempt scope_mismatch/policy scope_wrong_isolation scope_cancellation_wait repository_save_recover repository_conflicting_observation repository_missing_or_invalid repository_stale_turn repository_cancelled; do
+          for leaf in bytea_exact_reopen jsonb_text_not_canonical stale_observation_denied identical_replay conflicting_replay concurrent_replay update_denied delete_denied truncate_denied one_unchanged_record first_write_same first_write_conflict commit_failure_retry repository_commit_failure_retry scope_current scope_stale_turn scope_mismatch scope_mismatch/tenant scope_mismatch/subject scope_mismatch/actor scope_mismatch/agent scope_mismatch/release scope_mismatch/session scope_mismatch/attempt scope_mismatch/policy scope_wrong_isolation scope_cancellation_wait repository_save_recover repository_conflicting_observation repository_missing_or_invalid repository_stale_turn repository_cancelled; do
             grep -Fq -- "--- PASS: TestWorkspaceCheckpointPostgresWireRoundTrip/$leaf (" "$log"
           done
           if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointPostgresWireRoundTrip' "$log"; then
