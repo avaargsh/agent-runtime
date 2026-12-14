@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func issueObservationFixture(t *testing.T, ctx context.Context) (*pgxpool.Pool, *postgres.Store, run.CodingCheckpoint) {
+func deliveredCodingFixture(t *testing.T, ctx context.Context) (*pgxpool.Pool, *postgres.Store, run.CodingCheckpoint) {
 	t.Helper()
 	pool, store := newTestStore(t)
 	cmd := testIntent()
@@ -41,6 +41,12 @@ func issueObservationFixture(t *testing.T, ctx context.Context) (*pgxpool.Pool, 
 	if err := store.AcknowledgeRuntimeStart(ctx, lease); err != nil {
 		t.Fatal(err)
 	}
+	return pool, store, cp
+}
+
+func issueObservationFixture(t *testing.T, ctx context.Context) (*pgxpool.Pool, *postgres.Store, run.CodingCheckpoint) {
+	t.Helper()
+	pool, store, cp := deliveredCodingFixture(t, ctx)
 	if _, err := store.InspectDisposableIssueObservation(ctx, cp); !errors.Is(err, postgres.ErrIssueObservationDenied) {
 		t.Fatalf("missing model receipt exposed tool: %v", err)
 	}

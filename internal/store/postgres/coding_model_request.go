@@ -23,7 +23,7 @@ func (s *Store) ReserveDisposableModelObservation(ctx context.Context, cp run.Co
 		return false, err
 	}
 	requests := s.modelRequestRelation()
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginCancellationFencedObservation(ctx)
 	if err != nil {
 		return false, run.ErrRepositoryUnavailable
 	}
@@ -45,6 +45,17 @@ func (s *Store) ReserveDisposableModelObservation(ctx context.Context, cp run.Co
 		return false, run.ErrRepositoryUnavailable
 	}
 	if lockedRun != cp.RunID {
+		return false, ErrModelReceiptDenied
+	}
+	// Read cancellation after acquiring the Run lock, in a fresh statement.
+	// Cancellation writers share this lock; a committed request fences new
+	// reservations but does not establish that a prior provider call stopped.
+	_, cancellations := s.codingCancelRelations()
+	var cancelled bool
+	if err := tx.QueryRow(ctx, fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s WHERE run_id=$1::uuid)", cancellations), lockedRun).Scan(&cancelled); err != nil {
+		return false, run.ErrRepositoryUnavailable
+	}
+	if cancelled {
 		return false, ErrModelReceiptDenied
 	}
 	tag, err := tx.Exec(ctx, fmt.Sprintf(`
