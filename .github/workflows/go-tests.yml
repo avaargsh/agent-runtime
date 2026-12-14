@@ -162,7 +162,7 @@ jobs:
             grep -Fq -- "--- PASS: TestHistoricalFailureObservationExactArchiveBinding/$leaf (" "$log"
           done
           grep -Fq -- '--- PASS: TestFailureEvidenceRoleRejectsLivePrivilegeDrift (' "$log"
-          for leaf in foreign_schema_select foreign_schema_column_select foreign_schema_create extra_table_select column_update audit_select_revoked; do
+          for leaf in foreign_schema_select foreign_schema_column_select foreign_schema_create lookalike_toast_select lookalike_toast_column_select lookalike_temp_create extra_table_select column_update audit_select_revoked; do
             grep -Fq -- "--- PASS: TestFailureEvidenceRoleRejectsLivePrivilegeDrift/$leaf (" "$log"
           done
           if grep -Eq -- '--- SKIP: (TestHistoricalFailureObservationExactArchiveBinding|TestFailureEvidenceRoleRejectsLivePrivilegeDrift)' "$log"; then
