@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -127,6 +128,63 @@ func TestWorkspaceCheckpointACLCandidate(t *testing.T) {
 		var got []byte
 		if err := reader.QueryRow(ctx, "SELECT checkpoint FROM "+table+" WHERE turn_id=$1::uuid", turn.TurnID).Scan(&got); err != nil || !bytes.Equal(got, record) {
 			t.Fatalf("checkpoint changed: %v", err)
+		}
+	})
+
+	// Exercise the existing startup role attestor on the exact Workspace
+	// relation with real role drift, independently of direct SQL ACL tests.
+	readOnlyConfig := reader.Config()
+	readOnlyConfig.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	readOnly, err := pgxpool.NewWithConfig(ctx, readOnlyConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(readOnly.Close)
+	readerIdent := pgx.Identifier{reader.Config().ConnConfig.User}.Sanitize()
+	writerIdent := pgx.Identifier{writer.Config().ConnConfig.User}.Sanitize()
+	verify := func(conn *pgxpool.Pool) bool {
+		return postgres.VerifyWorkspaceCheckpointReadOnlyRoleForTest(ctx, conn)
+	}
+	t.Run("reader_startup_attested", func(t *testing.T) {
+		if !verify(readOnly) {
+			t.Fatal("legitimate SELECT-only Workspace role rejected")
+		}
+	})
+	for _, tc := range []struct {
+		name, grant, revoke string
+	}{
+		{"reader_column_update_drift", "GRANT UPDATE (checkpoint) ON " + table + " TO " + readerIdent, "REVOKE UPDATE (checkpoint) ON " + table + " FROM " + readerIdent},
+		{"reader_membership_drift", "GRANT " + writerIdent + " TO " + readerIdent, "REVOKE " + writerIdent + " FROM " + readerIdent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := pool.Exec(ctx, tc.grant); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if _, err := pool.Exec(ctx, tc.revoke); err != nil {
+					t.Error(err)
+				}
+			}()
+			if verify(readOnly) {
+				t.Fatal("Workspace role drift passed startup attestation")
+			}
+		})
+	}
+	t.Run("reader_search_path_drift", func(t *testing.T) {
+		cfg := readOnly.Config()
+		cfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
+		conn, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if verify(conn) {
+			t.Fatal("ambiguous search_path passed startup attestation")
+		}
+	})
+	t.Run("reader_startup_restored", func(t *testing.T) {
+		if !verify(readOnly) {
+			t.Fatal("restored SELECT-only Workspace role rejected")
 		}
 	})
 }
