@@ -136,6 +136,20 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run PostgreSQL integration tests
         run: go test -race -count=1 ./internal/store/postgres/...
+      - name: Require real Workspace checkpoint role ACL rehearsal
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-checkpoint-acl.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointACLCandidate$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointACLCandidate (' "$log"
+          for leaf in writer_insert_replay reader_select reader_insert_denied writer_update_denied writer_delete_denied writer_truncate_denied writer_ddl_denied reader_update_denied record_unchanged; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointACLCandidate/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointACLCandidate' "$log"; then
+            exit 1
+          fi
       - name: Require Workspace checkpoint immutable catalog rehearsal
         shell: bash
         run: |
