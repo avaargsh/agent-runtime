@@ -43,6 +43,14 @@ func TestFailureEvidenceRoleRejectsLivePrivilegeDrift(t *testing.T) {
 	for _, name := range []string{"runs", "runtime_run_principal_snapshots", "runtime_run_attempts", "runtime_decision_turns", "runtime_security_audit_events"} {
 		exec("GRANT SELECT ON " + qualified(name) + " TO " + role)
 	}
+	foreignSchema := pgx.Identifier{"foreign_" + roleName}.Sanitize()
+	foreignTable := pgx.Identifier{"foreign_" + roleName, "unrelated_business"}.Sanitize()
+	exec("CREATE SCHEMA " + foreignSchema)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DROP SCHEMA "+foreignSchema+" CASCADE")
+	})
+	exec("CREATE TABLE " + foreignTable + " (secret text)")
+	exec("GRANT USAGE ON SCHEMA " + foreignSchema + " TO " + role)
 	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +73,9 @@ func TestFailureEvidenceRoleRejectsLivePrivilegeDrift(t *testing.T) {
 	for _, tc := range []struct {
 		name, grant, revoke string
 	}{
+		{"foreign_schema_select", "GRANT SELECT ON " + foreignTable + " TO " + role, "REVOKE SELECT ON " + foreignTable + " FROM " + role},
+		{"foreign_schema_column_select", "GRANT SELECT (secret) ON " + foreignTable + " TO " + role, "REVOKE SELECT (secret) ON " + foreignTable + " FROM " + role},
+		{"foreign_schema_create", "GRANT CREATE ON SCHEMA " + foreignSchema + " TO " + role, "REVOKE CREATE ON SCHEMA " + foreignSchema + " FROM " + role},
 		{"extra_table_select", "GRANT SELECT ON " + qualified("runtime_outbox") + " TO " + role, "REVOKE SELECT ON " + qualified("runtime_outbox") + " FROM " + role},
 		{"column_update", "GRANT UPDATE (status) ON " + qualified("runs") + " TO " + role, "REVOKE UPDATE (status) ON " + qualified("runs") + " FROM " + role},
 		{"audit_select_revoked", "REVOKE SELECT ON " + qualified("runtime_security_audit_events") + " FROM " + role, "GRANT SELECT ON " + qualified("runtime_security_audit_events") + " TO " + role},
