@@ -403,11 +403,11 @@ func TestWorkspaceCheckpointPostgresWireRoundTrip(t *testing.T) {
 		// Inject a real deferred failure into the actual Store-owned
 		// transaction, rather than only the test-local persist helper.
 		if _, err := pool.Exec(ctx, `CREATE FUNCTION test_workspace_checkpoint_commit_failure()
-			RETURNS trigger LANGUAGE plpgsql AS $
+			RETURNS trigger LANGUAGE plpgsql AS $checkpoint_fault$
 			BEGIN
 				RAISE EXCEPTION 'test checkpoint commit fault' USING ERRCODE = '23514';
 			END;
-			$`); err != nil {
+			$checkpoint_fault$`); err != nil {
 			t.Fatal(err)
 		}
 		defer func() {
