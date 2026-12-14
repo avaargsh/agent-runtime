@@ -136,6 +136,20 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run PostgreSQL integration tests
         run: go test -race -count=1 ./internal/store/postgres/...
+      - name: Require real restricted Workspace Store transactions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-store-role.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointStoreRole$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointStoreRole (' "$log"
+          for leaf in missing_run_lock_denied missing_breaker_lock_denied restricted_save_recover revoked_insert_denied revoked_select_denied revoked_run_lock_denied restored_role_recover; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointStoreRole/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointStoreRole' "$log"; then
+            exit 1
+          fi
       - name: Require real Workspace checkpoint role ACL rehearsal
         shell: bash
         run: |
