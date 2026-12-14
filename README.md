@@ -25,13 +25,13 @@ The Runtime does not implement a workflow engine or a generic Agent Framework.
 ## Go toolchain for local verification
 
 [`go.mod`](go.mod) declares Go 1.26.0 as the module minimum. The
-[Go test workflow](.github/workflows/go-tests.yml) pins and checks Go 1.26.11
-for repository verification. For comparable local checks, select Go 1.26.11
+[Go test workflow](.github/workflows/go-tests.yml) pins and checks Go 1.26.12
+for repository verification. For comparable local checks, select Go 1.26.12
 and run from a clean checkout:
 
 ```sh
 export GOTOOLCHAIN=local
-test "$(go env GOVERSION)" = "go1.26.11"
+test "$(go env GOVERSION)" = "go1.26.12"
 go mod verify
 go mod tidy
 git diff --exit-code -- go.mod go.sum

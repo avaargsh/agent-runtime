@@ -165,6 +165,13 @@ func (s *Store) codingCancelRelations() (string, string) {
 		pgx.Identifier{schema, "runtime_coding_cancel_requests"}.Sanitize()
 }
 
+// Cancellation writers lock the Run but only insert into the request table.
+// The cancellation check after a Run lock wait needs a new statement snapshot.
+// Repeatable read and serializable would retain the pre-wait snapshot.
+func (s *Store) beginCancellationFencedObservation(ctx context.Context) (pgx.Tx, error) {
+	return s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+}
+
 func canonicalCancelID(value string) bool {
 	id, err := uuid.Parse(value)
 	return err == nil && id != uuid.Nil && id.String() == value
