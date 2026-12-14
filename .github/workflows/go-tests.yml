@@ -144,7 +144,7 @@ jobs:
           log="$RUNNER_TEMP/workspace-checkpoint-catalog.log"
           go test -race -count=1 -v -run '^TestWorkspaceCheckpointCatalogCandidate$' ./internal/store/postgres | tee "$log"
           grep -Fq -- '--- PASS: TestWorkspaceCheckpointCatalogCandidate (' "$log"
-          for leaf in intact mutation_disabled truncate_disabled mutation_replica_only truncate_origin_only mutation_dropped function_replaced; do
+          for leaf in intact mutation_disabled truncate_disabled mutation_replica_only truncate_origin_only mutation_dropped function_replaced column_nullable column_wrong_type column_default column_extra check_weakened primary_key_missing foreign_key_missing foreign_key_cascade; do
             grep -Fq -- "--- PASS: TestWorkspaceCheckpointCatalogCandidate/$leaf (" "$log"
           done
           if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointCatalogCandidate' "$log"; then
