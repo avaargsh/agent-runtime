@@ -24,6 +24,7 @@ on:
       - "internal/store/postgres/migrations/0011_runtime_decision_checkpoint.up.sql"
       - "internal/run/decision_checkpoint.go"
       - "internal/activities/decision_preparation.go"
+      - "internal/activities/metadata_preparation.go"
       - "internal/workflows/accepted_decision.go"
       - "internal/store/postgres/migrations/0006_runtime_start_outbox_leases.up.sql"
       - ".github/workflows/runtime-temporal-id-e2e.yml"
@@ -144,6 +145,12 @@ jobs:
           grep -Eq 'RUNTIME_ISSUE_MCP_SIGKILL_RECOVERY_PASS: tool_execution_id=[0-9a-f-]+ state=UNKNOWN$' "${RUNNER_TEMP}/issue-observation-test.log"
           grep -Fq 'RUNTIME_LOCAL_TOOL_CALL_COUNTS_PASS: mode=committed model=1 tool=1 authority=3' "${RUNNER_TEMP}/issue-observation-test.log"
           grep -Fq 'RUNTIME_LOCAL_TOOL_CALL_COUNTS_PASS: mode=unknown model=1 tool=1 authority=3' "${RUNNER_TEMP}/issue-observation-test.log"
+
+      - name: Real Metadata preparation Activity context and durable checkpoint
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestMetadataPreparationActivityRealTemporal$' ./internal/store/postgres | tee "${RUNNER_TEMP}/metadata-preparation-test.log"
+          grep -Fq -- '--- PASS: TestMetadataPreparationActivityRealTemporal ' "${RUNNER_TEMP}/metadata-preparation-test.log"
 
       - name: Real Temporal business continuation after a wake hint
         run: |

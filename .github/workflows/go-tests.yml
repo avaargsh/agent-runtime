@@ -347,3 +347,22 @@ jobs:
           for status in SUCCEEDED FAILED CANCELLED; do
             grep -Fq -- "--- PASS: TestLifecycleInspectionRealMTLSAndPostgreSQL/$status (" "${RUNNER_TEMP}/lifecycle-inspection.log"
           done
+
+      - name: Checkout exact Decision metadata consumer
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: avaargsh/agent-decision
+          ref: 90930f0b8ce4cf910733dfdf11b1771da595f675
+          path: .external-metadata-decision
+          persist-credentials: false
+      - name: Verify actual cross-repository Metadata mTLS and PostgreSQL role
+        env:
+          RUNTIME_METADATA_DECISION_EXTERNAL_DIR: ${{ github.workspace }}/.external-metadata-decision
+        run: |
+          set -euo pipefail
+          test "$(git -C "$RUNTIME_METADATA_DECISION_EXTERNAL_DIR" rev-parse HEAD)" = "90930f0b8ce4cf910733dfdf11b1771da595f675"
+          go test -race -count=1 -v -run '^TestMetadataAuthorityRequiresRoleBoundReadOnlyTransaction$' ./internal/store/postgres | tee "$RUNNER_TEMP/metadata-cross-repo.log"
+          grep -Fq -- '--- PASS: TestMetadataAuthorityRequiresRoleBoundReadOnlyTransaction ' "$RUNNER_TEMP/metadata-cross-repo.log"
+          for phase in current role-revoked cancelled; do
+            grep -Fq -- "pinned external Decision passed phase: $phase" "$RUNNER_TEMP/metadata-cross-repo.log"
+          done

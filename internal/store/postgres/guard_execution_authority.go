@@ -136,8 +136,18 @@ func (s *Store) verifyAuthorityReadOnlyRole(ctx context.Context, required []stri
 	if schema == "" {
 		schema = "public"
 	}
+	return verifyAuthorityReadOnlyRoleQuery(ctx, s.pool, schema, required, false)
+}
+
+// verifyAuthorityReadOnlyRoleQuery is shared by startup checks and the
+// Metadata observation transaction. Metadata additionally requires the
+// actual transaction to be read-only and the login role to remain current.
+func verifyAuthorityReadOnlyRoleQuery(ctx context.Context, q checkpointQueryer, schema string, required []string, requireReadOnlyTransaction bool) bool {
+	if ctx == nil || len(required) == 0 {
+		return false
+	}
 	var valid bool
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		WITH required(relname) AS (
 			SELECT unnest($2::text[])
 		),
@@ -154,6 +164,7 @@ func (s *Store) verifyAuthorityReadOnlyRole(ctx context.Context, required []stri
 			AND current_schema()=$1
 			AND has_schema_privilege(current_user,$1,'USAGE')
 			AND current_setting('default_transaction_read_only')='on'
+			AND (NOT $3::boolean OR (session_user=current_user AND current_setting('transaction_read_only')='on'))
 			AND NOT has_schema_privilege(current_user,$1,'CREATE')
 			AND NOT has_database_privilege(current_user,current_database(),'CREATE')
 			AND NOT EXISTS (
@@ -180,6 +191,6 @@ func (s *Store) verifyAuthorityReadOnlyRole(ctx context.Context, required []stri
 				AND NOT has_any_column_privilege(current_user,format('%I.%I',$1,relname),'INSERT,UPDATE,REFERENCES')
 			)
 		FROM required
-	`, schema, required).Scan(&valid)
+	`, schema, required, requireReadOnlyTransaction).Scan(&valid)
 	return err == nil && valid
 }

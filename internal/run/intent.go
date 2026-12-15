@@ -1,6 +1,8 @@
 package run
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -66,7 +68,7 @@ func (r IntentStartRequest) Validate() error {
 	if len(r.Input) == 0 {
 		return ErrInvalidRequest
 	}
-	if _, err := canonicalObject(r.Input); err != nil {
+	if _, err := CanonicalIntentInput(r.Input); err != nil {
 		return ErrInvalidRequest
 	}
 	return nil
@@ -75,5 +77,40 @@ func (r IntentStartRequest) Validate() error {
 // CanonicalIntentInput normalizes bounded JSON for stable replay comparisons.
 // Independent authenticated source validation belongs to the ACP adapter.
 func CanonicalIntentInput(input []byte) ([]byte, error) {
-	return canonicalObject(input)
+	canonical, err := canonicalObject(input)
+	if err != nil || len(input) == 0 {
+		return canonical, err
+	}
+	// Inspect original top-level selectors before normalization discards
+	// duplicate keys. A shadowed objective must never choose a different
+	// validation path. Other business inputs retain their existing contract.
+	d := json.NewDecoder(bytes.NewReader(input))
+	if _, err := d.Token(); err != nil {
+		return nil, ErrInvalidRequest
+	}
+	seenObjective := false
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return nil, ErrInvalidRequest
+		}
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return nil, ErrInvalidRequest
+		}
+		if key != "objective" {
+			continue
+		}
+		if seenObjective {
+			return nil, ErrInvalidRequest
+		}
+		seenObjective = true
+		var objective string
+		if json.Unmarshal(value, &objective) == nil && objective == "datahub_lineage_capture" {
+			if _, err := DigestMetadataDecisionInput(input); err != nil {
+				return nil, ErrInvalidRequest
+			}
+		}
+	}
+	return canonical, nil
 }
