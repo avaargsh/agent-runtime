@@ -5,6 +5,8 @@
 - Updated: 2026-11-02
 - Related: [Runtime baseline](architecture/BASELINE.md), [Agent plugin contract](architecture/AGENT-PLUGIN-CONTRACT.md), [Validation ledger](architecture/VALIDATION.md)
 
+The README local verification block requires the exact Go patch version pinned by the Go test workflow (currently 1.26.12), with `GOTOOLCHAIN=local`. That setting does not download a toolchain. Installation guidance and separately identified historical Go 1.26.11 validation are in [Local Go toolchain](LOCAL-TOOLCHAIN.md).
+
 This document turns the reliability review into testable release gates. A row is not complete because an interface or design document exists: implementation, automated verification, and real-environment acceptance are recorded separately.
 
 ## 1. Ownership boundaries
