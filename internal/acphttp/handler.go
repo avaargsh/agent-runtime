@@ -33,8 +33,9 @@ type Store interface {
 }
 
 type handler struct {
-	store    Store
-	identity string
+	store           Store
+	identity        string
+	lifecycleTenant string
 }
 
 // NewHandler refuses to expose a privileged Run creation endpoint without
@@ -195,6 +196,10 @@ func (h *handler) handleEnvelope(w http.ResponseWriter, r *http.Request, withPri
 		}
 		if err := snapshot.Validate(); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
+			return
+		}
+		if readOnly && r.URL.Path == lifecycleInspectPath {
+			h.inspectLifecycle(w, r, command, snapshot)
 			return
 		}
 		if readOnly {

@@ -248,6 +248,21 @@ func TestGuardExecutionAuthorityWorksWithSelectOnlyDatabaseRole(t *testing.T) {
 	if err != nil || got.RunAttemptID == "" || got.TurnID != turn.TurnID {
 		t.Fatalf("SELECT-only role could not read Guard authority: %+v err=%v", got, err)
 	}
+	// A column-level grant does not appear as a table-level UPDATE ACL.
+	// Both authority listeners must reject the same underlying write ability.
+	pointer := pgx.Identifier{schema, "runtime_current_attempts"}.Sanitize()
+	if _, err := pool.Exec(ctx, "GRANT UPDATE (generation) ON "+pointer+" TO "+roleIdent); err != nil {
+		t.Fatal(err)
+	}
+	if err := readOnlyStore.VerifyGuardExecutionAuthorityReadOnlyRole(ctx); !errors.Is(err, postgres.ErrGuardAuthorityDBRoleNotReadOnly) {
+		t.Fatalf("column UPDATE grant passed Guard read-only startup check: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "REVOKE UPDATE (generation) ON "+pointer+" FROM "+roleIdent); err != nil {
+		t.Fatal(err)
+	}
+	if err := readOnlyStore.VerifyGuardExecutionAuthorityReadOnlyRole(ctx); err != nil {
+		t.Fatalf("restored SELECT-only Guard role rejected: %v", err)
+	}
 	if err := postgres.New(pool).VerifyGuardExecutionAuthorityReadOnlyRole(ctx); !errors.Is(err, postgres.ErrGuardAuthorityDBRoleNotReadOnly) {
 		t.Fatalf("writer/superuser role passed Guard read-only startup check: %v", err)
 	}
