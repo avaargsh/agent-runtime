@@ -39,11 +39,11 @@ func (s *Store) GetMetadataDecisionAuthorityReadOnly(ctx context.Context, tenant
 		return empty, run.ErrRepositoryUnavailable
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if verifyAuthorityReadOnlyRole(ctx, tx, schema, true) != nil {
+	if !verifyAuthorityReadOnlyRoleQuery(ctx, tx, schema, decisionAuthorityReadRelations(), true) {
 		return empty, run.ErrRepositoryUnavailable
 	}
 	a, readErr := readBusinessDecisionAuthority(ctx, tx, rel, tenant, runID, invocationID, false, true)
-	if verifyAuthorityReadOnlyRole(ctx, tx, schema, true) != nil || ctx.Err() != nil {
+	if !verifyAuthorityReadOnlyRoleQuery(ctx, tx, schema, decisionAuthorityReadRelations(), true) || ctx.Err() != nil {
 		return empty, run.ErrRepositoryUnavailable
 	}
 	if readErr != nil {

@@ -1,6 +1,7 @@
 name: Go Runtime tests
 
 on:
+  workflow_dispatch:
   pull_request:
   # Validate the final merge commit, not only its pull-request source head.
   push:
@@ -14,14 +15,17 @@ env:
   GOTOOLCHAIN: local
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  # Preserve main verification evidence, including pending runs, and isolate manual runs.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && format('run-{0}', github.run_id) || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version: '1.26.12'
@@ -31,17 +35,87 @@ jobs:
           go version
       - name: Verify committed Go module lock
         run: |
-          go mod tidy
+          go mod verify
+          go mod tidy -diff
           git diff --exit-code -- go.mod go.sum
       - name: Run tests with race detector
         run: go test -race -count=1 ./...
+      - name: Require Failure Evidence handler grant and role checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/failure-evidence-handler.log"
+          go test -race -count=1 -v -run '^TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead$' ./internal/acphttp | tee "$log"
+          grep -Fq -- '--- PASS: TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead (' "$log"
+          for leaf in allowed no_tls expired_peer no_delegation duplicate_delegation duplicate_field tenant_override bad_selector denied grant_wrong_scope grant_expired authority_unavailable source_denied source_wrong_scope source_wrong_outcome revoked_during_read revision_changed postflight_unavailable role_denied_before role_denied_after role_denied_after_missing; do
+            grep -Fq -- "--- PASS: TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestFailureEvidenceHandlerChecksCurrentGrantBeforeAndAfterRead' "$log"; then
+            exit 1
+          fi
       - name: Vet
         run: go vet ./...
+      - name: Scan Go source for known vulnerabilities
+        timeout-minutes: 15
+        env:
+          GOBIN: ${{ runner.temp }}/runtime-scan-tools
+          GOVULNDB: https://vuln.go.dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go version -m "$GOBIN/govulncheck" | tee "$RUNNER_TEMP/govulncheck-scanner.txt"
+          for scope in source tests; do
+            args=()
+            if [[ "$scope" == tests ]]; then args=(-test); fi
+            "$GOBIN/govulncheck" "${args[@]}" -show verbose -db https://vuln.go.dev ./... 2>&1 | tee "$RUNNER_TEMP/govulncheck-$scope.log"
+            if grep -Eq '^Vulnerability #[0-9]+:' "$RUNNER_TEMP/govulncheck-$scope.log"; then
+              echo 'scan reported a vulnerability record, including module-only findings; fail closed' >&2
+              exit 1
+            fi
+          done
+          git diff --exit-code -- go.mod go.sum
+      - name: Retain vulnerability scan evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: go-vulnerability-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/govulncheck-scanner.txt
+            ${{ runner.temp }}/govulncheck-source.log
+            ${{ runner.temp }}/govulncheck-tests.log
+          if-no-files-found: warn
+          retention-days: 7
       - name: Check formatting
         run: |
           gofmt -d cmd internal
           gofmt -l cmd internal
           test -z "$(gofmt -l cmd internal)"
+      - name: Checkout exact ACP Workspace producer
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: avaargsh/agent-control-panel
+          ref: 81eb4c2841f1685bd02cfce0dadaad69713c50ca
+          path: .external-acp-workspace
+          persist-credentials: false
+      - name: Require reproducible ACP Workspace producer and Runtime consumer contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .external-acp-workspace rev-parse HEAD)" = "81eb4c2841f1685bd02cfce0dadaad69713c50ca"
+          generated="$RUNNER_TEMP/acp-workspace-generated.json"
+          bash internal/contextdata/testdata/generate_acp_workspace.sh .external-acp-workspace > "$generated"
+          cmp "$generated" internal/contextdata/testdata/acp_workspace.json
+          log="$RUNNER_TEMP/acp-workspace-consumer.log"
+          go test -race -count=1 -v -run '^TestACPWorkspaceProducerFixtures$' ./internal/contextdata | tee "$log"
+          grep -Fq -- '--- PASS: TestACPWorkspaceProducerFixtures (' "$log"
+          for leaf in escaped_utf8 nil_empty allocated_empty binary; do
+            grep -Fq -- "--- PASS: TestACPWorkspaceProducerFixtures/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestACPWorkspaceProducerFixtures' "$log"; then
+            exit 1
+          fi
+          echo 'ACP_WORKSPACE_PRODUCER_CONTRACT_PASS: pinned blobs, exact fixture bytes, four consumer cases'
 
   postgres-integration:
     runs-on: ubuntu-latest
@@ -76,6 +150,188 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Run PostgreSQL integration tests
         run: go test -race -count=1 ./internal/store/postgres/...
+      - name: Require real Failure Evidence archive and privilege drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/failure-evidence-postgres.log"
+          go test -race -count=1 -v -run '^(TestHistoricalFailureObservationExactArchiveBinding|TestFailureEvidenceRoleRejectsLivePrivilegeDrift)$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestHistoricalFailureObservationExactArchiveBinding (' "$log"
+          for leaf in tenant project subject intent request run attempt turn event malformed wrong-outcome wrong-type wrong-actor wrong-policy; do
+            grep -Fq -- "--- PASS: TestHistoricalFailureObservationExactArchiveBinding/$leaf (" "$log"
+          done
+          grep -Fq -- '--- PASS: TestFailureEvidenceRoleRejectsLivePrivilegeDrift (' "$log"
+          for leaf in foreign_schema_select foreign_schema_column_select foreign_schema_create lookalike_toast_select lookalike_toast_column_select lookalike_temp_create extra_table_select column_update audit_select_revoked; do
+            grep -Fq -- "--- PASS: TestFailureEvidenceRoleRejectsLivePrivilegeDrift/$leaf (" "$log"
+          done
+          if grep -Eq -- '--- SKIP: (TestHistoricalFailureObservationExactArchiveBinding|TestFailureEvidenceRoleRejectsLivePrivilegeDrift)' "$log"; then
+            exit 1
+          fi
+      - name: Require real restricted Workspace Store transactions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-store-role.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointStoreRole$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointStoreRole (' "$log"
+          for leaf in missing_run_lock_denied missing_breaker_lock_denied restricted_save_recover revoked_insert_denied revoked_select_denied revoked_run_lock_denied restored_role_recover; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointStoreRole/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointStoreRole' "$log"; then
+            exit 1
+          fi
+      - name: Require real Workspace checkpoint role ACL rehearsal
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-checkpoint-acl.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointACLCandidate$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointACLCandidate (' "$log"
+          for leaf in writer_insert_replay reader_select reader_insert_denied writer_update_denied writer_delete_denied writer_truncate_denied writer_ddl_denied reader_update_denied record_unchanged reader_startup_attested reader_column_update_drift reader_membership_drift reader_search_path_drift reader_startup_restored; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointACLCandidate/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointACLCandidate' "$log"; then
+            exit 1
+          fi
+      - name: Require Workspace foreign key internal trigger attestation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-checkpoint-fk.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift (' "$log"
+          for leaf in child_insert_disabled child_update_replica_only parent_delete_disabled parent_update_disabled; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointCatalogRejectsForeignKeyTriggerDrift' "$log"; then
+            exit 1
+          fi
+      - name: Require real v23 Workspace migration upgrade preservation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-v23-upgrade.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointMigrationV23Upgrade$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointMigrationV23Upgrade (' "$log"
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointMigrationV23Upgrade' "$log"; then
+            exit 1
+          fi
+      - name: Require registered Workspace checkpoint startup and restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-checkpoint-migration.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointMigrationStartup$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointMigrationStartup (' "$log"
+          for leaf in fresh_startup_restart_preserves_fact restart_rejects_disabled_trigger restart_rejects_missing_relation restart_rejects_nullable_checkpoint; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointMigrationStartup/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointMigrationStartup' "$log"; then
+            exit 1
+          fi
+      - name: Require Workspace checkpoint immutable catalog rehearsal
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-checkpoint-catalog.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointCatalogCandidate$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointCatalogCandidate (' "$log"
+          for leaf in intact mutation_disabled truncate_disabled mutation_replica_only truncate_origin_only mutation_dropped function_replaced column_nullable column_wrong_type column_default column_extra check_weakened primary_key_missing foreign_key_missing foreign_key_cascade; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointCatalogCandidate/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointCatalogCandidate' "$log"; then
+            exit 1
+          fi
+      - name: Require PostgreSQL Workspace checkpoint wire round-trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/workspace-checkpoint-pg.log"
+          go test -race -count=1 -v -run '^TestWorkspaceCheckpointPostgresWireRoundTrip$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkspaceCheckpointPostgresWireRoundTrip (' "$log"
+          for leaf in bytea_exact_reopen jsonb_text_not_canonical stale_observation_denied identical_replay conflicting_replay concurrent_replay update_denied delete_denied truncate_denied one_unchanged_record first_write_same first_write_conflict commit_failure_retry repository_commit_failure_retry scope_current scope_stale_turn scope_mismatch scope_mismatch/tenant scope_mismatch/subject scope_mismatch/actor scope_mismatch/agent scope_mismatch/release scope_mismatch/session scope_mismatch/attempt scope_mismatch/policy scope_wrong_isolation scope_cancellation_wait repository_save_recover repository_conflicting_observation repository_missing_or_invalid repository_stale_turn repository_cancelled; do
+            grep -Fq -- "--- PASS: TestWorkspaceCheckpointPostgresWireRoundTrip/$leaf (" "$log"
+          done
+          if grep -Fq -- '--- SKIP: TestWorkspaceCheckpointPostgresWireRoundTrip' "$log"; then
+            exit 1
+          fi
+      - name: Require PostgreSQL upgrade and cancellation regression evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/coding-cancellation-fence.log"
+          go test -race -count=1 -v -run '^(TestCodingObservationWaitsForCancellation|TestProcess03ModelReservationAfterCommittedCancellation|TestCodingMigrationV16PreservesRunAndOutbox)$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- "--- PASS: TestCodingMigrationV16PreservesRunAndOutbox (" "$log"
+          for isolation in read_committed repeatable_read serializable; do
+            for action in model_reservation issue_reservation issue_receipt; do
+              grep -Fq -- "--- PASS: TestCodingObservationWaitsForCancellation/$isolation/$action (" "$log"
+            done
+          done
+          for state in prebind bound reserved_before_cancel recorded_before_cancel; do
+            grep -Fq -- "--- PASS: TestProcess03ModelReservationAfterCommittedCancellation/$state (" "$log"
+          done
+      - name: Require authenticated finance admission replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/finance-authenticated-admission.log"
+          go test -race -count=1 -v -run '^TestAuthenticatedACPFinanceAdmissionRecoversSameRun$' ./internal/store/postgres | tee "$log"
+          grep -Fq -- '--- PASS: TestAuthenticatedACPFinanceAdmissionRecoversSameRun ' "$log"
+          grep -Fq 'FINANCE_AUTHENTICATED_ADMISSION_PASS: one Run, one finance Outbox, one principal, zero attempts' "$log"
+      - name: Require durable incident candidate denial
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/incident-candidate.log"
+          go test -race -count=1 -v -run '^TestIncidentEvidenceCandidateDurableBoundary$' ./internal/store/postgres | tee "$log"
+          for phase in candidate_only candidate_injected; do
+            grep -Fq -- "--- PASS: TestIncidentEvidenceCandidateDurableBoundary/$phase (" "$log"
+          done
+      - name: Require real Decision authority database startup fence
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/decision-authority-startup.log"
+          go test -race -count=1 -v -run '^TestDecisionAuthorityDatabaseStartup$' ./cmd/decision-authority-api | tee "$log"
+          for phase in privileged_writer missing_current_attempt_select column_update ambiguous_search_path select_only_reader; do
+            grep -Fq -- "--- PASS: TestDecisionAuthorityDatabaseStartup/$phase (" "$log"
+          done
+      - name: Require exact Runtime start lease binding in both profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/runtime-start-binding.log"
+          go test -race -count=1 -v -run '^TestRuntimeStartProfileExactLeaseBinding$' ./internal/store/postgres | tee "$log"
+          for profile in legacy finance; do
+            for operation in ack release; do
+              grep -Fq -- "--- PASS: TestRuntimeStartProfileExactLeaseBinding/$profile/$operation (" "$log"
+            done
+          done
+      - name: Require finance dispatcher durable ACK recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/finance-dispatch-recovery.log"
+          go test -race -count=1 -v -run '^TestFinanceDispatcherPostgresLostACKRecovery$' ./internal/store/postgres | tee "$log"
+          for phase in before-ack-commit after-ack-commit; do
+            grep -Fq -- "--- PASS: TestFinanceDispatcherPostgresLostACKRecovery/$phase (" "$log"
+          done
+      - name: Require real mTLS lifecycle observation of every terminal fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestLifecycleInspectionRealMTLSAndPostgreSQL$' ./internal/store/postgres | tee "${RUNNER_TEMP}/lifecycle-inspection.log"
+          for status in SUCCEEDED FAILED CANCELLED; do
+            grep -Fq -- "--- PASS: TestLifecycleInspectionRealMTLSAndPostgreSQL/$status (" "${RUNNER_TEMP}/lifecycle-inspection.log"
+          done
 
       - name: Checkout exact Decision metadata consumer
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
