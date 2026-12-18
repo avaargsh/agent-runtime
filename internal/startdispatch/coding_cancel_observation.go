@@ -27,13 +27,6 @@ type CodingCancellationObservation struct {
 	CanceledEventID        int64
 }
 
-// ObserveDisposableCodingCancellation is the error-only compatibility form of
-// ReadDisposableCodingCancellation.
-func ObserveDisposableCodingCancellation(ctx context.Context, store codingCancelReader, c client.Client, ref run.AcceptedCodingRef, executionID, requestID string) error {
-	_, err := ReadDisposableCodingCancellation(ctx, store, c, ref, executionID, requestID)
-	return err
-}
-
 // ReadDisposableCodingCancellation correlates an immutable Runtime request
 // with the exact disposable admission-probe execution and its terminal history.
 // It is read-only. Temporal history here does not independently attest the

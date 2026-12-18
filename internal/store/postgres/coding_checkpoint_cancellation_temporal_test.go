@@ -301,8 +301,8 @@ func runCodingCancellationFixture(t *testing.T, unrelated bool) {
 		t.Fatalf("wrong execution must not resolve to the live workflow: %v", err)
 	}
 	assertPersisted()
-	if err := startdispatch.ObserveDisposableCodingCancellation(stepCtx, reopened, c, codingRef, dispatch.ExecutionID, requestID); !errors.Is(err, startdispatch.ErrUnverifiedCodingCancellation) {
-		t.Fatalf("running execution must not qualify as canceled: %v", err)
+	if fact, err := startdispatch.ReadDisposableCodingCancellation(stepCtx, reopened, c, codingRef, dispatch.ExecutionID, requestID); !errors.Is(err, startdispatch.ErrUnverifiedCodingCancellation) || fact.RecordedRequest.RequestID != "" || fact.CancelRequestedEventID != 0 || fact.CanceledEventID != 0 {
+		t.Fatalf("running execution must not expose cancellation evidence: %+v (%v)", fact, err)
 	}
 
 	// Submit the cancellation through a disposable client. The test transport
