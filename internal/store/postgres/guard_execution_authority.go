@@ -38,7 +38,14 @@ func (s *Store) GetTrustedGuardExecutionAuthority(
 	if err != nil {
 		return result, run.ErrRepositoryUnavailable
 	}
-	err = s.pool.QueryRow(ctx, fmt.Sprintf(`
+	return readGuardExecutionAuthority(ctx, s.pool, rel, tenantID, runID, turnID)
+}
+
+// readGuardExecutionAuthority shares the existing identity-only projection
+// with callers that already own a transaction. It acquires no locks itself.
+func readGuardExecutionAuthority(ctx context.Context, q checkpointQueryer, rel checkpointRelations, tenantID, runID, turnID string) (run.GuardExecutionAuthority, error) {
+	var result run.GuardExecutionAuthority
+	err := q.QueryRow(ctx, fmt.Sprintf(`
 		SELECT r.tenant_id, r.run_id::text, r.agent_id, r.agent_release_id,
 		       r.session_id, r.workflow_id, a.temporal_execution_id::text,
 		       a.run_attempt_id::text, t.turn_id::text, t.invocation_id::text,
@@ -107,26 +114,42 @@ var ErrGuardAuthorityDBRoleNotReadOnly = errors.New("Guard authority database ro
 // membership. default_transaction_read_only is defense in depth, not the
 // authorization boundary.
 func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) error {
-	if s == nil || s.pool == nil || ctx == nil {
+	if !s.verifyAuthorityReadOnlyRole(ctx, []string{
+		"runs", "runtime_run_principal_snapshots", "runtime_run_attempts",
+		"runtime_current_attempts", "runtime_decision_turns", "runtime_circuit_breakers",
+	}) {
 		return ErrGuardAuthorityDBRoleNotReadOnly
 	}
+	return nil
+}
+
+// Both dedicated authority listeners use the same schema and role checks;
+// only their exact required relation sets differ.
+func (s *Store) verifyAuthorityReadOnlyRole(ctx context.Context, required []string) bool {
+	if s == nil || s.pool == nil || ctx == nil || len(required) == 0 {
+		return false
+	}
 	if _, _, _, _, err := s.harnessRelations(); err != nil {
-		return ErrGuardAuthorityDBRoleNotReadOnly
+		return false
 	}
 	schema := s.pool.Config().ConnConfig.RuntimeParams["search_path"]
 	if schema == "" {
 		schema = "public"
 	}
+	return verifyAuthorityReadOnlyRoleQuery(ctx, s.pool, schema, required, false)
+}
+
+// verifyAuthorityReadOnlyRoleQuery is shared by startup checks and the
+// Metadata observation transaction. Metadata additionally requires the
+// actual transaction to be read-only and the login role to remain current.
+func verifyAuthorityReadOnlyRoleQuery(ctx context.Context, q checkpointQueryer, schema string, required []string, requireReadOnlyTransaction bool) bool {
+	if ctx == nil || len(required) == 0 {
+		return false
+	}
 	var valid bool
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		WITH required(relname) AS (
-			VALUES
-				('runs'),
-				('runtime_run_principal_snapshots'),
-				('runtime_run_attempts'),
-				('runtime_current_attempts'),
-				('runtime_decision_turns'),
-				('runtime_circuit_breakers')
+			SELECT unnest($2::text[])
 		),
 		persistent_tables AS (
 			SELECT c.relname
@@ -141,6 +164,7 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 			AND current_schema()=$1
 			AND has_schema_privilege(current_user,$1,'USAGE')
 			AND current_setting('default_transaction_read_only')='on'
+			AND (NOT $3::boolean OR (session_user=current_user AND current_setting('transaction_read_only')='on'))
 			AND NOT has_schema_privilege(current_user,$1,'CREATE')
 			AND NOT has_database_privilege(current_user,current_database(),'CREATE')
 			AND NOT EXISTS (
@@ -153,8 +177,8 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 				WHERE granted_role.rolname<>current_user
 				  AND pg_has_role(current_user,granted_role.rolname,'MEMBER')
 			)
-			AND (SELECT count(*) FROM persistent_tables)=6
-			AND count(*)=6
+			AND (SELECT count(*) FROM persistent_tables)=cardinality($2::text[])
+			AND count(*)=cardinality($2::text[])
 			AND bool_and(
 				has_table_privilege(current_user,format('%I.%I',$1,relname),'SELECT')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'INSERT')
@@ -163,11 +187,10 @@ func (s *Store) VerifyGuardExecutionAuthorityReadOnlyRole(ctx context.Context) e
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'TRUNCATE')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'REFERENCES')
 				AND NOT has_table_privilege(current_user,format('%I.%I',$1,relname),'TRIGGER')
+				-- Table-level ACL checks alone do not detect column grants.
+				AND NOT has_any_column_privilege(current_user,format('%I.%I',$1,relname),'INSERT,UPDATE,REFERENCES')
 			)
 		FROM required
-	`, schema).Scan(&valid)
-	if err != nil || !valid {
-		return ErrGuardAuthorityDBRoleNotReadOnly
-	}
-	return nil
+	`, schema, required, requireReadOnlyTransaction).Scan(&valid)
+	return err == nil && valid
 }

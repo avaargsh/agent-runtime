@@ -18,6 +18,18 @@ import (
 
 func newTestStore(t *testing.T) (*pgxpool.Pool, *postgres.Store) {
 	t.Helper()
+	pool := newTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	store := postgres.New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	return pool, store
+}
+
+func newTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL is not set; PostgreSQL integration test skipped")
@@ -63,11 +75,7 @@ func newTestStore(t *testing.T) (*pgxpool.Pool, *postgres.Store) {
 		adminPool.Close()
 	})
 
-	store := postgres.New(pool)
-	if err := store.Migrate(ctx); err != nil {
-		t.Fatalf("apply migrations: %v", err)
-	}
-	return pool, store
+	return pool
 }
 
 func candidate(id string) run.Run {

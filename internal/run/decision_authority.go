@@ -36,9 +36,28 @@ type DecisionAuthority struct {
 }
 
 func (a DecisionAuthority) Validate() error {
+	return a.validate(DecisionAuthoritySchema)
+}
+
+const MetadataDecisionAuthoritySchema = "runtime.metadata-decision-authority.v1"
+
+// MetadataDecisionAuthority observes a committed Metadata checkpoint only.
+// It is a distinct protocol, never a SRE continuation or a Permit. The
+// Runtime reader must recompute the Metadata digest from immutable input;
+// Validate alone cannot prove its origin or current enrollment.
+type MetadataDecisionAuthority DecisionAuthority
+
+func (a MetadataDecisionAuthority) Validate() error {
+	if a.BreakerEpoch != 1 || a.BreakerVersion != 1 {
+		return ErrDecisionPreparationDenied
+	}
+	return DecisionAuthority(a).validate(MetadataDecisionAuthoritySchema)
+}
+
+func (a DecisionAuthority) validate(schema string) error {
 	ref := AcceptedDecisionRef{TenantID: a.TenantID, RunID: a.RunID, WorkflowID: a.WorkflowID,
 		RunIntentID: a.RunIntentID, RequestDigest: a.RequestDigest}
-	if ref.Validate() != nil || a.SchemaVersion != DecisionAuthoritySchema ||
+	if ref.Validate() != nil || a.SchemaVersion != schema ||
 		a.Phase != DecisionWaitingAuthority || a.Status != string(StatusRunning) ||
 		a.BreakerState != "CLOSED" || a.BreakerEpoch < 1 || a.BreakerVersion < 1 ||
 		!sha256Digest.MatchString(a.ConfigDigest) || !sha256Digest.MatchString(a.InputDigest) ||
