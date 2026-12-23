@@ -185,6 +185,14 @@ The Worker pings PostgreSQL and applies its embedded versioned migrations (`Migr
 Decision data protection adapters are not configured; model egress will fail closed until a detector, encrypted Vault and rehydration authorizer are injected
 ```
 
+The Runtime's encrypted Token Vault contract now has independently testable
+OpenBao KV v2 record and managed data-key adapters. This is not a default
+Worker wiring: the detector, current rehydration policy authority, and
+trusted workload credential provisioning must still be configured together.
+The local acceptance uses a fresh TLS OpenBao server with separate restricted
+credentials, persisted encrypted records, rotation, restart and denial cases.
+See [managed Token Vault contract and reproducible test](docs/architecture/RUNTIME-SECURITY-BOUNDARY-RFC.md#66-managed-openbao-kv-v2-adapter).
+
 Optional ledger check, using the same `DATABASE_URL`:
 
 ```sh

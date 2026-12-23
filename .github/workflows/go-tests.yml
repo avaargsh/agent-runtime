@@ -55,6 +55,16 @@ jobs:
           test -z "$(ls -A "$outside")"
       - name: Run tests with race detector
         run: go test -race -count=1 ./...
+      - name: Verify actual managed Token Vault on isolated OpenBao
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/openbao_2.7.4_linux_amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 \
+            -o "$archive" https://github.com/openbao/openbao/releases/download/v2.7.4/openbao_2.7.4_linux_amd64.tar.gz
+          printf '%s  %s\n' 07da74902ea02b35acf06dd5e446e02fd8dd982f82ca06a0ae6c4e27a38d0cd4 "$archive" | sha256sum --check --strict
+          python3 -B scripts/verify_openbao_vault.py --archive "$archive" | tee "$RUNNER_TEMP/openbao-vault-acceptance.log"
+          grep -Fq 'RUNTIME_OPENBAO_KV2_REAL_PASS:' "$RUNNER_TEMP/openbao-vault-acceptance.log"
       - name: Require Failure Evidence handler grant and role checks
         shell: bash
         run: |
