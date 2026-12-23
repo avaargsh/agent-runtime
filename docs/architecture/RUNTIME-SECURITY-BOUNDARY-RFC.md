@@ -197,6 +197,90 @@ Vault records are scoped by tenant and Run, expire, and are not portable between
 
 Vault outage, key unavailability, scanner failure or policy lookup failure blocks external egress when protected data may be present. The implementation must never fall back to sending the original payload.
 
+### 6.6 Managed OpenBao KV v2 adapter
+
+The existing `EncryptedVault` can use `OpenBaoRecordStore` and
+`OpenBaoKeyProvider` in `internal/dataprotection`. Neither the normal Worker
+nor a Framework plugin instantiates these adapters by default. They do not
+supply the detector, data-class egress policy, rehydration authorization, or
+workload credential broker, and do not authorize model or protected effects.
+
+Use two independently provisioned KV v2 mounts. The following examples use
+`runtime-records` and `runtime-keys`; mount names are explicit trusted
+configuration. Tenant and Run path segments are the lowercase hexadecimal
+encoding of their exact opaque identifier bytes (not a privacy mechanism).
+Do not use names, emails, or other sensitive values as those identifiers.
+
+- The record mount contains only ciphertext records at
+  `records/<tenant-hex>/<run-hex>/<token-hex>`; the AES-GCM implementation
+  authenticates the scope, type, key revision and expiry. Writes use KV v2
+  CAS=0, and reads refuse records whose current version is not 1.
+- The separate key mount contains an independently generated 32-byte data
+  encryption key at `keys/<tenant-hex>`, stored as the base64 string `key`.
+  The current KV version supplies `KeyID=kv2-v<N>`. Reads of historical
+  versions name that exact version. Operator key rotation writes a new KV
+  version; applications cannot write key material.
+- Keep historical key versions available for outstanding token lifetimes;
+  do not recreate deleted key metadata or silently renumber versions. Configure
+  mount retention intentionally (no automatic version deletion for active
+  records in this adapter). The existing encrypted Vault enforces token
+  expiry; an independently authorized retention process must handle storage
+  deletion. Destruction or revocation causes restoration to fail closed.
+- The adapter is a trusted Runtime client using TLS verification and separate
+  current workload credentials, not an OpenBao operator or a key manager.
+  `Token(ctx, scope)` receives validated tenant/Run routing (key read passes
+  tenant only). Keys are returned to trusted Runtime process memory per the
+  existing `KeyProvider` abstraction. This is managed key storage, not
+  non-exportable HSM/Transit encryption; no memory-zeroing or production
+  readiness claim is made.
+
+Example operator policy scope for one opaque tenant (replace placeholders
+with their exact encoded identifiers). Grant these to separate short-lived
+tokens delivered by the deployment's workload identity mechanism. Use
+narrower Run-level paths where possible. Neither credential may create
+mounts, update/delete/list records, rotate keys, or access other tenants.
+
+```hcl
+# Record credential only
+path "runtime-records/data/records/<tenant-hex>/*" {
+  capabilities = ["create", "read"]
+}
+
+# Separate key-reader credential
+path "runtime-keys/data/keys/<tenant-hex>" {
+  capabilities = ["read"]
+}
+```
+
+The adapter does not follow redirects, use environment HTTP proxies, log
+provider response bodies, or fall back to plaintext/ordinary Runtime storage.
+An unavailable key, Vault, credential, unexpected record revision, malformed
+response, or unverified TLS boundary fails closed. This is only the Vault
+portion of the model/tool boundary; authorization before disclosure remains
+independent.
+
+**Reproduce the real test (Linux amd64, development only).** Download the
+pinned official [OpenBao 2.7.4 archive](https://github.com/openbao/openbao/releases/tag/v2.7.4)
+and run:
+
+```sh
+go mod download
+python3 -B scripts/verify_openbao_vault.py --archive /path/to/openbao_2.7.4_linux_amd64.tar.gz
+```
+
+The script verifies the archive SHA256, initializes a private, TLS-protected
+disk-backed OpenBao server and separate restricted credentials, then uses
+actual Go processes before and after a real server restart. It tests one
+winner for concurrent creates, cross-tenant/Run denial, rotation with
+historical decryption, scope substitution, expiry, unexpected record
+revision, destroyed key, revoked token, and service outage. It only uses
+synthetic values, disposes of its private state, and never uses an existing
+server or deployment credentials. It does not test an authorized business
+model or MCP invocation.
+
+Reference: [OpenBao KV v2 API](https://openbao.org/docs/next/api/secret/kv/kv-v2/)
+and [HTTP API TLS contract](https://openbao.org/api-docs/).
+
 ## 7. Stable Go boundaries
 
 The first implementation should keep interfaces small and injected at Runtime boundaries:
