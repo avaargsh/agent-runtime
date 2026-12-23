@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
@@ -310,7 +311,7 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 	}
 	success := false
 	defer func() {
-		if !success {
+		if !success && w != nil {
 			w.Stop()
 		}
 	}()
@@ -365,8 +366,98 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 		t.Fatal(err)
 	}
 	var verifyRevokedGuard func()
+	var literal *exec.Cmd
+	var literalLog *os.File
+	defer func() {
+		if literal != nil && literal.Process != nil {
+			_ = literal.Process.Kill()
+			_ = literal.Wait()
+		}
+		if literalLog != nil {
+			_ = literalLog.Close()
+			if !success {
+				raw, _ := os.ReadFile(literalLog.Name())
+				t.Logf("installed Worker failure: %s", raw)
+			}
+		}
+	}()
 	if boundConfig != "" {
-		verifyRevokedGuard = submitLiveGuardProposal(t, ctx, pool, result, durable, actual.Client, dir, boundConfig, func(a *activities.GuardAdmission) { guardActivity.Store(a) }, c)
+		verifyRevokedGuard = submitLiveGuardProposal(t, ctx, pool, result, durable, actual.Client, dir, boundConfig, func(a *activities.GuardAdmission, offer literalGuardOffer) {
+			bin := os.Getenv("RUNTIME_LITERAL_COMPOSED_WORKER")
+			if bin == "" {
+				guardActivity.Store(a)
+				return
+			}
+			if !filepath.IsAbs(bin) || os.Getenv("GUARD_EXTERNAL_KNOWN_READ") != "1" {
+				t.Fatal("literal Worker requires exact positive local lane")
+			}
+			u, e := url.Parse(dsn)
+			if e != nil || u.Path != "/runtime_dev" || u.Hostname() != "127.0.0.1" {
+				t.Fatal("literal Worker database scope mismatch")
+			}
+			password, e := os.ReadFile(os.Getenv("RUNTIME_LITERAL_COMPOSED_PASSWORD_FILE"))
+			if e != nil {
+				t.Fatal("literal Worker owner credential unavailable")
+			}
+			u.User = url.UserPassword("runtime_dev", strings.TrimSpace(string(password)))
+			u.RawQuery = "sslmode=disable"
+			decisionOrigin, e := os.ReadFile(filepath.Join(dir, "origin"))
+			if e != nil {
+				t.Fatal(e)
+			}
+			guardCA := filepath.Join(privateDir, "literal-guard-ca.pem")
+			if e := os.WriteFile(guardCA, []byte(offer.CA), 0600); e != nil {
+				t.Fatal(e)
+			}
+			cfg := map[string]any{
+				"schema":   "runtime.reference-authority.v1",
+				"decision": map[string]string{"origin": string(decisionOrigin), "peer": "spiffe://example.org/decision-api", "ca_file": filepath.Join(dir, "decision-ca.pem"), "cert_file": filepath.Join(dir, "worker-cert.pem"), "key_file": keyPath},
+				"guard":    map[string]string{"origin": offer.Origin, "peer": "spiffe://platform.example/ns/guard/sa/admission", "ca_file": guardCA, "cert_file": offer.CertFile, "key_file": offer.KeyFile},
+				"metrics":  map[string]string{"agent_release_id": a.Binding.AgentReleaseID, "config_digest": a.Binding.ConfigDigest, "policy_revision": a.Binding.PolicyRevision, "resource_ref": a.Binding.ResourceRef, "policy_digest": a.Binding.Policy.PolicyDigest, "approval_policy_ref": a.Binding.Policy.ApprovalPolicyRef},
+			}
+			raw, e := json.Marshal(cfg)
+			if e != nil {
+				t.Fatal(e)
+			}
+			cfgPath := filepath.Join(privateDir, "literal-authority.json")
+			if e := os.WriteFile(cfgPath, raw, 0600); e != nil {
+				t.Fatal(e)
+			}
+			// Stop all test-side pollers before transferring to the literal
+			// packaged executable on the same queue and durable state.
+			w.Stop()
+			w = nil
+			literal = exec.CommandContext(ctx, bin)
+			literal.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "RUNTIME_DEV_REFERENCE_ENABLE=true", "RUNTIME_DEV_REFERENCE_TENANT=" + cp.TenantID,
+				"DATABASE_URL=" + u.String(), "TEMPORAL_ADDRESS=" + frontend, "RUNTIME_DEV_REFERENCE_AUTHORITY_CONFIG=" + cfgPath}
+			literalLog, e = os.Create(filepath.Join(privateDir, "literal-worker.log"))
+			if e != nil {
+				t.Fatal(e)
+			}
+			literal.Stdout, literal.Stderr = literalLog, literalLog
+			if e := literal.Start(); e != nil {
+				t.Fatal(e)
+			}
+			prefix := []byte(fmt.Sprintf("%d@", literal.Process.Pid))
+			for deadline := time.Now().Add(20 * time.Second); ; {
+				ok := true
+				for _, kind := range []string{"workflow", "activity"} {
+					probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					probe := exec.CommandContext(probeCtx, "temporal", "--address", frontend, "--output", "json", "task-queue", "describe", "--task-queue", workflows.AcceptedDecisionQueue, "--task-queue-type", kind)
+					out, e := probe.Output()
+					cancel()
+					ok = ok && e == nil && bytes.Contains(out, prefix)
+				}
+				if ok {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("literal installed Worker not polling both queues")
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			t.Logf("RUNTIME_LITERAL_SAME_RUN_WORKER_TAKEOVER_PASS run=%s pid=%d", cp.RunID, literal.Process.Pid)
+		}, c)
 	}
 	// This marker follows independent Guard subprocesses for the live
 	// four-authority positive, postflight ACL restore and revoked phases.
