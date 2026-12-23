@@ -586,6 +586,25 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := verifyWorkspaceCheckpointCatalog(ctx, tx); err != nil {
 		return err
 	}
+	var v25Applied bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM runtime_schema_migrations WHERE version = 25)").Scan(&v25Applied); err != nil {
+		return err
+	}
+	if !v25Applied {
+		script, err := migrationFiles.ReadFile("migrations/0025_runtime_known_read_result.up.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, string(script)); err != nil {
+			return fmt.Errorf("apply known read result migration: %w", err)
+		}
+		if _, err = tx.Exec(ctx, "INSERT INTO runtime_schema_migrations (version) VALUES (25)"); err != nil {
+			return err
+		}
+	}
+	if err := verifyKnownReadResultCatalog(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit schema migration: %w", err)
 	}

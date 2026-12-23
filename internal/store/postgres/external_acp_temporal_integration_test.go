@@ -132,6 +132,10 @@ func TestExternalACPAdmissionTemporalRecovery(t *testing.T) {
 	}
 	var runs, starts, delivered, turns, checkpoints int
 	var status string
+	wantStatus := "CANCELLED"
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+		wantStatus = "SUCCEEDED"
+	}
 	if err := pool.QueryRow(ctx, `
 		SELECT (SELECT count(*) FROM runs),
 		       (SELECT count(*) FROM runtime_outbox WHERE event_type='RUN_START_REQUESTED'),
@@ -140,9 +144,9 @@ func TestExternalACPAdmissionTemporalRecovery(t *testing.T) {
 		       (SELECT count(*) FROM runtime_decision_checkpoints),
 		       (SELECT status FROM runs WHERE run_id=$1::uuid)
 	`, runID).Scan(&runs, &starts, &delivered, &turns, &checkpoints, &status); err != nil ||
-		runs != 1 || starts != 1 || delivered != 1 || turns != 1 || checkpoints != 1 || status != "CANCELLED" {
+		runs != 1 || starts != 1 || delivered != 1 || turns != 1 || checkpoints != 1 || status != wantStatus {
 		t.Fatalf("external chain duplicated durable work or lost cancellation: %d/%d/%d/%d/%d/%s %v", runs, starts, delivered, turns, checkpoints, status, err)
 	}
-	t.Logf("external ACP business Run %s, Workflow %s, Temporal execution %s, Attempt %s, Turn %s, recovered %s then CANCELLED",
-		runID, receipt.WorkflowID, executionID, checkpoint.AttemptID, checkpoint.TurnID, checkpoint.Phase)
+	t.Logf("external ACP business Run %s, Workflow %s, Temporal execution %s, Attempt %s, Turn %s, recovered %s then %s",
+		runID, receipt.WorkflowID, executionID, checkpoint.AttemptID, checkpoint.TurnID, checkpoint.Phase, status)
 }

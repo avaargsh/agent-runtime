@@ -91,6 +91,21 @@ func (h *handler) inspectLifecycle(w http.ResponseWriter, r *http.Request, comma
 	case run.StatusQueued, run.StatusRunning, run.StatusSucceeded, run.StatusFailed, run.StatusCancelled:
 		result := foundResponse(receipt)
 		result["run_status"] = string(status)
+		if status == run.StatusSucceeded {
+			if known, ok := h.store.(interface {
+				LookupIntentKnownReadWithPrincipal(context.Context, run.IntentStartRequest, run.PrincipalSnapshot) (*run.KnownReadSummary, error)
+			}); ok {
+				fact, err := known.LookupIntentKnownReadWithPrincipal(r.Context(), command, principal)
+				if err != nil || (fact != nil && !fact.Valid()) {
+					writeError(w, http.StatusServiceUnavailable, "STORE_UNAVAILABLE")
+					return
+				}
+				if fact != nil {
+					result["known_read_result"] = fact
+				}
+			}
+		}
+
 		writeJSON(w, http.StatusOK, result)
 	default:
 		writeError(w, http.StatusServiceUnavailable, "STORE_UNAVAILABLE")

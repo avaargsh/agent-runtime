@@ -126,6 +126,11 @@ func TestSecurityAuditTruncateGuardUpgradesPreviouslyAppliedV4(t *testing.T) {
 		"DROP TRIGGER runtime_outbox_start_profile ON runtime_outbox",
 		"DROP FUNCTION route_runtime_start_profile()",
 		"DROP INDEX runtime_outbox_finance_start_claim_idx",
+		"DROP TRIGGER runtime_known_read_run_fence_v25 ON runs",
+		"DROP TABLE runtime_known_read_results",
+		"DROP FUNCTION runtime_known_read_run_fence_v25()",
+		"DROP FUNCTION runtime_known_read_causal_v25()",
+		"DELETE FROM runtime_schema_migrations WHERE version = 25",
 		"DROP TABLE runtime_workspace_checkpoints",
 		"DELETE FROM runtime_schema_migrations WHERE version = 24",
 		"DELETE FROM runtime_schema_migrations WHERE version = 23",
@@ -181,8 +186,8 @@ func TestSecurityAuditTruncateGuardUpgradesPreviouslyAppliedV4(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT max(version) FROM runtime_schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 24 {
-		t.Fatalf("migration version after v4-to-latest upgrade = %d, want 24", version)
+	if version != 25 {
+		t.Fatalf("migration version after v4-to-latest upgrade = %d, want 25", version)
 	}
 	if _, err := pool.Exec(ctx, `TRUNCATE runtime_security_audit_events`); err == nil {
 		t.Fatal("previously applied v4 database still permits audit TRUNCATE")
@@ -498,6 +503,11 @@ func TestSecurityMigrationV4RollsBackAtomically(t *testing.T) {
 		"DROP TRIGGER runtime_outbox_start_profile ON runtime_outbox",
 		"DROP FUNCTION route_runtime_start_profile()",
 		"DROP INDEX runtime_outbox_finance_start_claim_idx",
+		"DROP TRIGGER runtime_known_read_run_fence_v25 ON runs",
+		"DROP TABLE runtime_known_read_results",
+		"DROP FUNCTION runtime_known_read_run_fence_v25()",
+		"DROP FUNCTION runtime_known_read_causal_v25()",
+		"DELETE FROM runtime_schema_migrations WHERE version = 25",
 		"DROP TABLE runtime_workspace_checkpoints",
 		"DELETE FROM runtime_schema_migrations WHERE version = 24",
 		"DELETE FROM runtime_schema_migrations WHERE version = 23",

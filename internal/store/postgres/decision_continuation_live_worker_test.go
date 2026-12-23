@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -67,6 +68,9 @@ func TestVerifiedDecisionContinuationWorkerProcess(t *testing.T) {
 	timeout := 2 * time.Minute
 	if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") == "1" {
 		timeout = 3 * time.Minute
+		if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+			timeout = 5 * time.Minute // isolated coordination only
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -127,7 +131,7 @@ func waitContinuationFixture(t *testing.T, ctx context.Context, path string, lim
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	for {
-		if filepath.Base(path) == "source-revoked" && os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") == "1" {
+		if (filepath.Base(path) == "source-revoked" || filepath.Base(path) == "guard-known-read-ready") && os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") == "1" {
 			if _, err := os.Stat(filepath.Join(filepath.Dir(path), "decision-fixture-failed")); err == nil {
 				t.Fatal("independent Decision/Guard fixture failed")
 			}
@@ -200,6 +204,14 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 			_ = verify.Process.Kill()
 			_ = verify.Wait()
 			t.Logf("Decision process evidence on failure:\n%s", log.Bytes())
+			if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+				for _, phase := range []string{"verified", "revoked"} {
+					if raw, e := os.ReadFile(filepath.Join(dir, "guard-"+phase+".log")); e == nil {
+						t.Logf("Guard driver progress %s:\n%s", phase, raw)
+					}
+				}
+			}
+
 		}
 	}()
 	waitContinuationFixture(t, ctx, filepath.Join(dir, "origin"), 30*time.Second)
@@ -276,6 +288,23 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 		}
 		return got, err
 	}, activity.RegisterOptions{Name: "ContinueAcceptedDecision"})
+	var guardActivity atomic.Pointer[activities.GuardAdmission]
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+		w.RegisterActivityWithOptions(func(ctx context.Context, cp run.DecisionCheckpoint) (run.GuardAdmissionCheckpoint, error) {
+			a := guardActivity.Load()
+			if a == nil {
+				return run.GuardAdmissionCheckpoint{}, run.ErrDecisionPreparationDenied
+			}
+			return a.AdmitMetrics(ctx, cp)
+		}, activity.RegisterOptions{Name: "AdmitMetrics"})
+		w.RegisterActivityWithOptions(func(ctx context.Context, cp run.DecisionCheckpoint, link run.GuardAdmissionCheckpoint) (run.KnownReadCheckpoint, error) {
+			a := guardActivity.Load()
+			if a == nil {
+				return run.KnownReadCheckpoint{}, run.ErrDecisionPreparationDenied
+			}
+			return a.CompleteKnownRead(ctx, cp, link)
+		}, activity.RegisterOptions{Name: "CompleteKnownRead"})
+	}
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +366,7 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 	}
 	var verifyRevokedGuard func()
 	if boundConfig != "" {
-		verifyRevokedGuard = submitLiveGuardProposal(t, ctx, pool, result, durable, actual.Client, dir, boundConfig)
+		verifyRevokedGuard = submitLiveGuardProposal(t, ctx, pool, result, durable, actual.Client, dir, boundConfig, func(a *activities.GuardAdmission) { guardActivity.Store(a) }, c)
 	}
 	// This marker follows independent Guard subprocesses for the live
 	// four-authority positive, postflight ACL restore and revoked phases.
@@ -351,11 +380,18 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 	// Even a recovered, committed historical result does not allow new
 	// execution after a source revokes its authority.
 	current, err := store.GetDecisionAuthority(ctx, cp.TenantID, cp.RunID, cp.TurnID)
-	if err != nil || current != durable.Authority {
-		t.Fatalf("current business authority changed unexpectedly: %v", err)
-	}
-	if _, err := actual.Client.Verify(ctx, current); !errors.Is(err, run.ErrDecisionPreparationDenied) {
-		t.Fatalf("revoked Evidence re-authorized accepted Decision: %v", err)
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+		if err == nil {
+			t.Fatal("terminal Run retained execution authority")
+		}
+		result.Phase = run.KnownReadCommitted
+	} else {
+		if err != nil || current != durable.Authority {
+			t.Fatalf("current business authority changed unexpectedly: %v", err)
+		}
+		if _, err := actual.Client.Verify(ctx, current); !errors.Is(err, run.ErrDecisionPreparationDenied) {
+			t.Fatalf("revoked Evidence re-authorized accepted Decision: %v", err)
+		}
 	}
 	if verifyRevokedGuard != nil {
 		verifyRevokedGuard()
@@ -368,7 +404,7 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 	if err != nil || !strings.Contains(log.String(), "--- PASS: TestExternalLiveDecisionCore ") {
 		t.Fatalf("actual Decision subprocess did not complete: %v %s", err, log.Bytes())
 	}
-	t.Logf("actual Runtime continuation SIGKILL recovered Run %s Attempt %s Turn %s Decision %s DECISION_ACCEPTED; live source revocation denied", cp.RunID, cp.AttemptID, cp.TurnID, result.DecisionID)
+	t.Logf("actual Runtime continuation SIGKILL recovered Run %s Attempt %s Turn %s Decision %s %s; live source revocation denied", cp.RunID, cp.AttemptID, cp.TurnID, result.DecisionID, result.Phase)
 	success = true
 	return w, result, log.Bytes()
 }

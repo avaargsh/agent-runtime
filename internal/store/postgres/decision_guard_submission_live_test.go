@@ -10,22 +10,26 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/avaargsh/agent-runtime/internal/activities"
 	"github.com/avaargsh/agent-runtime/internal/decision"
 	"github.com/avaargsh/agent-runtime/internal/executionsafety"
 	"github.com/avaargsh/agent-runtime/internal/guard"
 	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
+	"github.com/avaargsh/agent-runtime/internal/workflows"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.temporal.io/sdk/client"
 )
 
 // This is only the composed test fixture, never a production discovery or
 // permission registry. The supplied Runtime credential is from the isolated
 // controller, not a Guard database role or an ACP user's bearer token.
 func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Pool, cp run.DecisionCheckpoint,
-	receipt run.DecisionContinuationReceipt, verifier *decision.ContinuationClient, dir, configPath string) func() {
+	receipt run.DecisionContinuationReceipt, verifier *decision.ContinuationClient, dir, configPath string, configure func(*activities.GuardAdmission), temporalClient client.Client) func() {
 	t.Helper()
 	if !filepath.IsAbs(configPath) {
 		t.Fatal("absolute bound fixture required")
@@ -114,6 +118,24 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 	if err != nil || historical != linked {
 		t.Fatal("independent Runtime readback did not match link")
 	}
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+		configure(&activities.GuardAdmission{Store: store, Decision: verifier, Client: client, Binding: binding, TenantID: cp.TenantID})
+		if err := temporalClient.SignalWorkflow(ctx, cp.WorkflowID, cp.ExecutionID, workflows.GuardAdmissionReadySignal, nil); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		var checkpoint run.GuardAdmissionCheckpoint
+		for time.Now().Before(deadline) {
+			q, e := temporalClient.QueryWorkflow(ctx, cp.WorkflowID, cp.ExecutionID, workflows.GuardAdmissionCheckpointQuery)
+			if e == nil && q.Get(&checkpoint) == nil && checkpoint.Matches(cp) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !checkpoint.Matches(cp) || checkpoint.OperationID != linked.GuardOperationID {
+			t.Fatal("actual Workflow did not recover existing Guard link")
+		}
+	}
 	// Only send the completed operation selector for Guard to independently
 	// read its own different database, exact bytes, key and original identity.
 	tmp := filepath.Join(dir, "runtime-guard-linked.tmp")
@@ -124,6 +146,32 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 		t.Fatal(err)
 	}
 	t.Logf("RUNTIME_GUARD_SUBMISSION_LINK_PASS run=%s attempt=%s turn=%s step=%s operation=%s proposals=1 links=1 events=4 audit=4 decision_selector=verified_record unknown_recovered=true", cp.RunID, cp.AttemptID, cp.TurnID, s.StepID, linked.GuardOperationID)
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+		marker := waitContinuationFixture(t, ctx, filepath.Join(dir, "guard-known-read-ready"), 150*time.Second)
+		if string(marker) != linked.GuardOperationID {
+			t.Fatal("wrong actual known read operation")
+		}
+		if err := temporalClient.SignalWorkflow(ctx, cp.WorkflowID, cp.ExecutionID, workflows.KnownReadReadySignal, map[string]string{"value": "forged"}); err != nil {
+			t.Fatal(err)
+		}
+		var terminal run.DecisionCheckpoint
+		if err := temporalClient.GetWorkflow(ctx, cp.WorkflowID, cp.ExecutionID).Get(ctx, &terminal); err != nil || terminal.Phase != run.KnownReadCommitted || terminal.RunID != cp.RunID {
+			t.Fatalf("actual Workflow terminal %v %+v", err, terminal)
+		}
+		var state, value, digest string
+		var results, events int
+		if err := pool.QueryRow(ctx, `SELECT r.status,k.fact->>'value',k.evidence_digest,(SELECT count(*) FROM runtime_known_read_results),(SELECT count(*) FROM runtime_outbox WHERE event_type='RUN_KNOWN_READ_COMMITTED') FROM runs r JOIN runtime_known_read_results k ON k.run_id=r.run_id WHERE r.run_id=$1::uuid AND k.operation_id=$2::uuid`, cp.RunID, linked.GuardOperationID).Scan(&state, &value, &digest, &results, &events); err != nil || state != "SUCCEEDED" || len(digest) != 64 || results != 1 || events != 1 {
+			t.Fatalf("actual known read %s %s %s %d %d %v", state, value, digest, results, events, err)
+		}
+		metric, err := strconv.ParseFloat(value, 64)
+		if err != nil || metric <= 0.05 || metric > 1 {
+			t.Fatal("actual metric outside isolated latency range")
+		}
+		if err := os.WriteFile(filepath.Join(dir, "runtime-known-read-committed"), []byte(linked.GuardOperationID), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("RUNTIME_KNOWN_READ_WORKFLOW_PASS run=%s operation=%s evidence=%s result=1 audit=1 status=SUCCEEDED temporal=COMPLETED", cp.RunID, linked.GuardOperationID, digest)
+	}
 	return func() {
 		if _, _, err := guard.AdmitAcceptedMetrics(ctx, postgres.New(pool), verifier, client, cp, binding); !errors.Is(err, run.ErrDecisionPreparationDenied) {
 			t.Fatalf("revoked source allowed fresh Runtime submission: %v", err)
