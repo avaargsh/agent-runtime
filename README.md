@@ -164,6 +164,8 @@ That command printed `SERVING`.
 
 ### Start the Worker
 
+Leave `RUNTIME_DEV_REFERENCE_ENABLE` and `RUNTIME_DEV_REFERENCE_TENANT` unset for this ordinary quickstart. The isolated ACP reference-only mode is separate and explicitly opt-in.
+
 From the repository root:
 
 ```sh
@@ -303,3 +305,18 @@ Before each Decision HTTP call, the Activity reads the owning Tenant's Run break
 
 The current Worker calls a remote Decision HTTP plugin and does not spawn a local Agent process or shell. This guard therefore cancels the in-flight HTTP request; process-group, cgroup or container termination belongs to a future local sandbox runtime.
 
+
+### Isolated reference-only SRE development mode
+
+The native ACP developer preview can explicitly enable `RUNTIME_DEV_REFERENCE_ENABLE=true`
+and `RUNTIME_DEV_REFERENCE_TENANT=<local tenant>` on its Runtime API and Worker.
+Use only fresh, isolated `runtime_dev` PostgreSQL and numeric loopback Temporal
+addresses. The API also needs `TEMPORAL_ADDRESS` and its existing mTLS configuration.
+The normal Runtime startup does not expose the reference-start or lifecycle endpoint.
+The explicit reference-only worker consumes `runtime-accepted-decision-development-v1`
+and resolves the exact accepted Run reference from PostgreSQL. It has no model,
+MCP, or protected-effect authority. A STARTED response confirms actual Temporal
+history for that exact reference, not task completion; preparation may remain
+WAITING_AUTHORITY. A lost HTTP reply is recoverable by repeating the same explicit
+authorized start: previously delivered outbox state must match actual history.
+This mode is not a production dispatch contract.

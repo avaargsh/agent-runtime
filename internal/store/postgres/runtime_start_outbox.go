@@ -307,3 +307,33 @@ func validRuntimeStartLease(l RuntimeStartLease) bool {
 		validRuntimeStartOwner(l.Owner) &&
 		l.Attempt >= 1 && l.Attempt <= maxRuntimeStartAttempts
 }
+
+// AcceptedDecisionStartDelivered is only the local delivery fact. The caller
+// must independently inspect the matching Temporal Workflow type/queue/history;
+// a legacy probe's delivered row never constitutes a business start.
+func (s *Store) AcceptedDecisionStartDelivered(ctx context.Context, ref run.AcceptedDecisionRef) (bool, error) {
+	if s == nil || s.pool == nil || ref.Validate() != nil {
+		return false, ErrInvalidRuntimeStartLease
+	}
+	r, _, o, err := s.runIntentRelations()
+	if err != nil {
+		return false, err
+	}
+	var delivered bool
+	err = s.pool.QueryRow(ctx, fmt.Sprintf(`
+        SELECT o.delivered_at IS NOT NULL
+        FROM %s r JOIN %s o ON o.aggregate_id=r.run_id AND o.tenant_id=r.tenant_id
+        WHERE r.tenant_id=$1 AND r.run_id=$2::uuid AND r.run_intent_id=$3::uuid
+          AND r.source_request_digest=$4 AND r.workflow_id=$5 AND o.event_type='RUN_START_REQUESTED'
+          AND o.payload->>'tenant_id'=r.tenant_id
+          AND o.payload->>'run_id'=r.run_id::text AND o.payload->>'run_intent_id'=r.run_intent_id::text
+          AND o.payload->>'request_digest'=r.source_request_digest AND o.payload->>'workflow_id'=r.workflow_id
+    `, r, o), ref.TenantID, ref.RunID, ref.RunIntentID, ref.RequestDigest, ref.WorkflowID).Scan(&delivered)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, run.ErrRepositoryUnavailable
+	}
+	return delivered, nil
+}
