@@ -16,6 +16,8 @@ import (
 	"github.com/avaargsh/agent-runtime/internal/startdispatch"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 	"github.com/avaargsh/agent-runtime/internal/workflows"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
@@ -141,12 +143,33 @@ func TestIncidentEvidenceCandidateTemporalDenialAfterLostACK(t *testing.T) {
 	defer w.Stop()
 
 	lost := &lostStartACK{Client: c}
-	first, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, store, lost, "incident-first", time.Minute, time.Millisecond)
-	if !errors.Is(err, startdispatch.ErrUnverifiedStart) || first.Delivered || lost.calls != 1 {
-		t.Fatalf("lost ACK unexpectedly treated as delivery: %+v %v", first, err)
+	ref := acceptedDecisionRef(receipt)
+	// The repaired dispatcher refuses this mismatched input before leasing.
+	// Preserve this test's historical-uncertain-start scenario: simulate a
+	// pre-fix consumer that already leased and committed the wrong Workflow,
+	// then verify the new dispatcher reconciles only its existing history.
+	refused, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, store, lost, ref, "incident-new", time.Minute, time.Millisecond)
+	if !errors.Is(err, run.ErrDecisionPreparationDenied) || refused.Found || lost.calls != 0 {
+		t.Fatalf("new invalid profile consumed an outbox or Temporal start: %+v %v", refused, err)
+	}
+	lease, found, err := store.ClaimRuntimeStart(ctx, "historical-incident", time.Minute)
+	if err != nil || !found || lease.RunID != ref.RunID || lease.Attempt != 1 {
+		t.Fatal("historical fixture lease unavailable")
+	}
+	_, err = lost.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: ref.WorkflowID, TaskQueue: workflows.AcceptedDecisionQueue,
+		WorkflowIDReusePolicy:                    enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+		WorkflowIDConflictPolicy:                 enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+		WorkflowExecutionErrorWhenAlreadyStarted: true, WorkflowExecutionTimeout: 5 * time.Minute,
+	}, workflows.AcceptedDecisionWorkflow, ref)
+	if err == nil || lost.calls != 1 {
+		t.Fatal("historical lost ACK fixture failed")
+	}
+	if err := store.ReleaseRuntimeStart(ctx, lease, time.Millisecond); err != nil {
+		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)
-	second, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, postgres.New(pool), lost, "incident-recover", time.Minute, time.Millisecond)
+	second, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, postgres.New(pool), lost, ref, "incident-recover", time.Minute, time.Millisecond)
 	if err != nil || !second.Delivered || second.RunID != receipt.RunID || second.ExecutionID == "" || lost.calls != 1 {
 		t.Fatalf("recovery failed or attempted a second start: %+v %v", second, err)
 	}

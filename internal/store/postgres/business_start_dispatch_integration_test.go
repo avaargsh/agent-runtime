@@ -47,7 +47,7 @@ func TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK(t *testing.
 	}
 	defer w.Stop()
 	lost := &lostStartACK{Client: c}
-	first, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, store, lost, "business-first", time.Minute, time.Millisecond)
+	first, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, store, lost, acceptedDecisionRef(receipt), "business-first", time.Minute, time.Millisecond)
 	if err == nil || first.Delivered || lost.calls != 1 {
 		t.Fatalf("lost business start ACK treated as success: %+v %v", first, err)
 	}
@@ -58,7 +58,7 @@ func TestBusinessStartDispatcherUsesRealCheckpointAndRecoversLostACK(t *testing.
 		t.Fatalf("probe consumer accepted unrelated business history: %+v %v", wrong, err)
 	}
 	time.Sleep(20 * time.Millisecond)
-	second, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, postgres.New(pool), lost, "business-recovered", time.Minute, time.Millisecond)
+	second, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, postgres.New(pool), lost, acceptedDecisionRef(receipt), "business-recovered", time.Minute, time.Millisecond)
 	if err != nil || !second.Delivered || second.RunID != receipt.RunID || lost.calls != 1 {
 		t.Fatalf("business dispatcher replay created or accepted another execution: %+v %v", second, err)
 	}

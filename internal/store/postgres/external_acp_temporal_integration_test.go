@@ -85,7 +85,7 @@ func TestExternalACPAdmissionTemporalRecovery(t *testing.T) {
 	// Start with no Worker. Temporal must commit the actual Workflow before
 	// a Worker sees it. The existing fault injector loses the accepted ACK.
 	lost := &lostStartACK{Client: c}
-	first, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, store, lost, "external-first", time.Minute, time.Millisecond)
+	first, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, store, lost, acceptedDecisionRef(receipt), "external-first", time.Minute, time.Millisecond)
 	if err == nil || first.Delivered || !first.Found || first.RunID != runID || lost.calls != 1 {
 		t.Fatalf("external Run did not enter uncertain start: %+v %v", first, err)
 	}
@@ -107,7 +107,7 @@ func TestExternalACPAdmissionTemporalRecovery(t *testing.T) {
 	}
 	c = server.Client()
 	lost.Client = c
-	second, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, postgres.New(pool), lost, "external-restarted", time.Minute, time.Millisecond)
+	second, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, postgres.New(pool), lost, acceptedDecisionRef(receipt), "external-restarted", time.Minute, time.Millisecond)
 	if err != nil || !second.Delivered || second.RunID != runID ||
 		second.ExecutionID != executionID || lost.calls != 1 {
 		t.Fatalf("external recovery created or accepted a second execution: %+v %v", second, err)
@@ -126,7 +126,7 @@ func TestExternalACPAdmissionTemporalRecovery(t *testing.T) {
 		checkpoint.ConfigDigest != principal.ConfigDigest {
 		t.Fatal("business checkpoint did not bind accepted external input and principal")
 	}
-	again, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, store, c, "external-terminal", time.Minute, time.Second)
+	again, err := startdispatch.DispatchAcceptedDecisionOnce(ctx, store, c, acceptedDecisionRef(receipt), "external-terminal", time.Minute, time.Second)
 	if err != nil || again.Found {
 		t.Fatalf("delivered start was re-claimed: %+v %v", again, err)
 	}

@@ -85,8 +85,37 @@ func DispatchOnce(ctx context.Context, store StartStore, c client.Client, owner 
 // Workflow ID, inspect-only recovery and exact history verification. Only
 // a dedicated isolated business worker may consume this queue. A probe
 // start/queue is incompatible and must never be adopted as business work.
-func DispatchAcceptedDecisionOnce(ctx context.Context, store StartStore, c client.Client, owner string, ttl, retryDelay time.Duration) (Result, error) {
-	return dispatch(ctx, store, c, owner, ttl, retryDelay, startProfile{
+type AcceptedDecisionStartStore interface {
+	ClaimAcceptedDecisionStart(context.Context, run.AcceptedDecisionRef, string, time.Duration) (postgres.RuntimeStartLease, bool, error)
+	AcknowledgeRuntimeStart(context.Context, postgres.RuntimeStartLease) error
+	ReleaseRuntimeStart(context.Context, postgres.RuntimeStartLease, time.Duration) error
+}
+type exactDecisionStart struct {
+	AcceptedDecisionStartStore
+	ref run.AcceptedDecisionRef
+}
+
+func (s exactDecisionStart) ClaimRuntimeStart(ctx context.Context, owner string, ttl time.Duration) (postgres.RuntimeStartLease, bool, error) {
+	lease, found, err := s.ClaimAcceptedDecisionStart(ctx, s.ref, owner, ttl)
+	if err != nil || !found {
+		return lease, found, err
+	}
+	if lease.TenantID != s.ref.TenantID || lease.RunID != s.ref.RunID || lease.WorkflowID != s.ref.WorkflowID ||
+		lease.RunIntentID != s.ref.RunIntentID || lease.RequestDigest != s.ref.RequestDigest {
+		// A faulty adapter may already hold a different lease. Never send
+		// or acknowledge an unrelated identity; let that lease expire.
+		return postgres.RuntimeStartLease{}, false, ErrExecutionConflict
+	}
+	return lease, true, nil
+}
+
+// The selected Run reference comes from the trusted acceptance boundary.
+// A new start cannot select an unrelated pending Issue/finance/SRE Run.
+func DispatchAcceptedDecisionOnce(ctx context.Context, store AcceptedDecisionStartStore, c client.Client, ref run.AcceptedDecisionRef, owner string, ttl, retryDelay time.Duration) (Result, error) {
+	if store == nil || ref.Validate() != nil {
+		return Result{}, ErrInvalidConfig
+	}
+	return dispatch(ctx, exactDecisionStart{store, ref}, c, owner, ttl, retryDelay, startProfile{
 		name: workflows.AcceptedDecisionWorkflow, queue: workflows.AcceptedDecisionQueue,
 		argument: func(p ProbeInput) any {
 			return run.AcceptedDecisionRef{TenantID: p.TenantID, RunID: p.RunID, WorkflowID: p.WorkflowID,
