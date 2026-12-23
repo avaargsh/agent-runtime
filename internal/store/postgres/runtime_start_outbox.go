@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/avaargsh/agent-runtime/internal/run"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -50,7 +51,70 @@ func (s *Store) ClaimFinanceRuntimeStart(ctx context.Context, owner string, ttl 
 	return s.claimRuntimeStart(ctx, owner, ttl, financeStartEventType)
 }
 
+// ClaimAcceptedDecisionStart targets one explicitly selected accepted SRE Run.
+// A new start must match the typed business input and current closed breaker
+// before the lease is mutated. Previously attempted starts remain inspect-only
+// (including historical invalid inputs); never submit a replacement workflow.
+func (s *Store) ClaimAcceptedDecisionStart(ctx context.Context, ref run.AcceptedDecisionRef, owner string, ttl time.Duration) (RuntimeStartLease, bool, error) {
+	if s == nil || s.pool == nil || ref.Validate() != nil || !validRuntimeStartOwner(owner) || ttl < time.Microsecond {
+		return RuntimeStartLease{}, false, ErrInvalidRuntimeStartLease
+	}
+	runTable, _, outboxTable, err := s.runIntentRelations()
+	if err != nil {
+		return RuntimeStartLease{}, false, err
+	}
+	rel, err := s.checkpointRelations()
+	if err != nil {
+		return RuntimeStartLease{}, false, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return RuntimeStartLease{}, false, run.ErrRepositoryUnavailable
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	var raw []byte
+	var attempts int32
+	var breakerState string
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+        SELECT r.input, o.attempts, b.state
+        FROM %s r
+        JOIN %s o ON o.aggregate_id=r.run_id AND o.tenant_id=r.tenant_id
+        JOIN %s b ON b.scope_kind='RUN' AND b.scope_id=r.run_id::text
+        WHERE r.tenant_id=$1 AND r.run_id=$2::uuid AND r.run_intent_id=$3::uuid
+          AND r.source_request_digest=$4 AND r.workflow_id=$5
+          AND r.status IN ('QUEUED','RUNNING')
+          AND o.event_type='RUN_START_REQUESTED' AND o.delivered_at IS NULL
+        FOR UPDATE OF o FOR SHARE OF r,b
+    `, runTable, outboxTable, rel.breakers), ref.TenantID, ref.RunID, ref.RunIntentID, ref.RequestDigest, ref.WorkflowID).Scan(&raw, &attempts, &breakerState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RuntimeStartLease{}, false, nil
+	}
+	if err != nil {
+		return RuntimeStartLease{}, false, run.ErrRepositoryUnavailable
+	}
+	if attempts == 0 {
+		if _, err := run.DigestSREDecisionInput(raw); err != nil || breakerState != "CLOSED" {
+			return RuntimeStartLease{}, false, run.ErrDecisionPreparationDenied
+		}
+	}
+	lease, found, err := s.claimRuntimeStartWith(ctx, tx, owner, ttl, runStartEventType, &ref)
+	if err != nil || !found {
+		return lease, found, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RuntimeStartLease{}, false, run.ErrRepositoryUnavailable
+	}
+	return lease, true, nil
+}
+
 func (s *Store) claimRuntimeStart(ctx context.Context, owner string, ttl time.Duration, eventType string) (RuntimeStartLease, bool, error) {
+	if s == nil || s.pool == nil {
+		return RuntimeStartLease{}, false, errors.New("Runtime PostgreSQL store unavailable")
+	}
+	return s.claimRuntimeStartWith(ctx, s.pool, owner, ttl, eventType, nil)
+}
+
+func (s *Store) claimRuntimeStartWith(ctx context.Context, q checkpointQueryer, owner string, ttl time.Duration, eventType string, ref *run.AcceptedDecisionRef) (RuntimeStartLease, bool, error) {
 	if s == nil || s.pool == nil {
 		return RuntimeStartLease{}, false, errors.New("Runtime PostgreSQL store unavailable")
 	}
@@ -62,6 +126,12 @@ func (s *Store) claimRuntimeStart(ctx context.Context, owner string, ttl time.Du
 		return RuntimeStartLease{}, false, err
 	}
 	var lease RuntimeStartLease
+	args := []any{owner, ttl.Microseconds(), maxRuntimeStartAttempts, eventType}
+	selector := ""
+	if ref != nil {
+		selector = " AND r.tenant_id=$5 AND r.run_id=$6::uuid AND r.run_intent_id=$7::uuid AND r.source_request_digest=$8 AND r.workflow_id=$9"
+		args = append(args, ref.TenantID, ref.RunID, ref.RunIntentID, ref.RequestDigest, ref.WorkflowID)
+	}
 	query := fmt.Sprintf(`
 		WITH candidate AS (
 			SELECT o.outbox_id
@@ -85,7 +155,7 @@ func (s *Store) claimRuntimeStart(ctx context.Context, owner string, ttl time.Du
 			  AND o.delivered_at IS NULL
 			  AND o.attempts < $3
 			  AND o.available_at <= clock_timestamp()
-			  AND (o.lease_owner IS NULL OR o.lease_expires_at <= clock_timestamp())
+			  AND (o.lease_owner IS NULL OR o.lease_expires_at <= clock_timestamp()) %s
 			ORDER BY o.available_at, o.created_at, o.outbox_id
 			LIMIT 1 FOR UPDATE OF o SKIP LOCKED
 		)
@@ -98,8 +168,8 @@ func (s *Store) claimRuntimeStart(ctx context.Context, owner string, ttl time.Du
 		RETURNING o.outbox_id::text, o.tenant_id, r.run_intent_id::text,
 			r.source_request_digest, r.run_id::text, r.workflow_id,
 			o.lease_owner, o.attempts
-	`, outboxTable, runTable, principalTable, outboxTable, runTable)
-	err = s.pool.QueryRow(ctx, query, owner, ttl.Microseconds(), maxRuntimeStartAttempts, eventType).Scan(
+	`, outboxTable, runTable, principalTable, selector, outboxTable, runTable)
+	err = q.QueryRow(ctx, query, args...).Scan(
 		&lease.OutboxID, &lease.TenantID, &lease.RunIntentID,
 		&lease.RequestDigest, &lease.RunID, &lease.WorkflowID,
 		&lease.Owner, &lease.Attempt,
