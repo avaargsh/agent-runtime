@@ -134,7 +134,11 @@ func readBusinessDecisionAuthority(ctx context.Context, q checkpointQueryer, rel
 		`, rel.turns)
 	}
 	if lock {
-		query += " FOR UPDATE OF r FOR SHARE OF b"
+		// Run lifecycle writers still conflict with NO KEY UPDATE, as
+		// do Run identity deletion/key changes. Existing TurnIntent FK
+		// checks may take KEY SHARE without forming Run -> Turn and Turn
+		// -> Run lock cycles during proposal admission.
+		query += " FOR NO KEY UPDATE OF r FOR SHARE OF b"
 	}
 	err := q.QueryRow(ctx, query, tenant, runID, invocationID).Scan(
 		&a.TenantID, &a.RunID, &a.RunIntentID, &a.RequestDigest, &a.WorkflowID,

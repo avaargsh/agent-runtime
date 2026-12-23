@@ -1,0 +1,137 @@
+package postgres_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/avaargsh/agent-runtime/internal/decision"
+	"github.com/avaargsh/agent-runtime/internal/executionsafety"
+	"github.com/avaargsh/agent-runtime/internal/guard"
+	"github.com/avaargsh/agent-runtime/internal/run"
+	"github.com/avaargsh/agent-runtime/internal/store/postgres"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// This is only the composed test fixture, never a production discovery or
+// permission registry. The supplied Runtime credential is from the isolated
+// controller, not a Guard database role or an ACP user's bearer token.
+func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Pool, cp run.DecisionCheckpoint,
+	receipt run.DecisionContinuationReceipt, verifier *decision.ContinuationClient, dir, configPath string) func() {
+	t.Helper()
+	if !filepath.IsAbs(configPath) {
+		t.Fatal("absolute bound fixture required")
+	}
+	var offer struct {
+		Origin     string
+		CA         string
+		Submission struct {
+			SchemaVersion string `json:"schema_version"`
+			RunID         string `json:"run_id"`
+			DecisionID    string `json:"decision_id"`
+			PlanID        string `json:"plan_id"`
+			PlanHash      string `json:"plan_hash"`
+			StepID        string `json:"step_id"`
+			Capability    struct{ ID, Version string }
+			ResourceRef   string `json:"resource_ref"`
+			Arguments     json.RawMessage
+		}
+	}
+	raw := waitContinuationFixture(t, ctx, filepath.Join(dir, "guard-submission-offer"), 35*time.Second)
+	if len(raw) > 16384 || json.Unmarshal(raw, &offer) != nil {
+		t.Fatal("invalid isolated Guard listener offer")
+	}
+	s := offer.Submission
+	if s.SchemaVersion != "action-submission.v1" || s.RunID != cp.RunID || s.DecisionID != cp.DecisionID || s.PlanHash != cp.PlanHash ||
+		s.Capability.ID != "sre.metrics.read" || s.Capability.Version != "1.0.0" || s.ResourceRef != "payments" || string(s.Arguments) != "{}" {
+		t.Fatal("offer differs from pinned local first metrics step")
+	}
+	// The fixture's trusted immutable release only allows the exact read
+	// scope above. Bind that test policy to the existing ACP config/revision.
+	// Guard still verifies the live independent ACP/Decision/Runtime bindings.
+	pDigest := sha256.Sum256([]byte("local-fixture/metrics-admission-v1\x00" + cp.ConfigDigest + "\x00" + cp.PolicyRevision))
+	binding := guard.Binding{AgentReleaseID: receipt.Authority.AgentReleaseID, ConfigDigest: cp.ConfigDigest, PolicyRevision: cp.PolicyRevision, ResourceRef: "payments",
+		Policy: executionsafety.ToolPolicy{CapabilityID: "sre.metrics.read", CapabilityVersion: "1.0.0", PolicyDigest: "sha256:" + hex.EncodeToString(pDigest[:]),
+			EffectClass: executionsafety.EffectReadOnly, Idempotent: true}}
+	selection := guard.Selection{PlanID: s.PlanID, StepID: s.StepID, CapabilityID: s.Capability.ID, CapabilityVersion: s.Capability.Version, ResourceRef: s.ResourceRef}
+	// Read only the separate test client credential, not the restricted
+	// writer/reader DSNs in the controller's config JSON.
+	credentialDir := filepath.Dir(configPath)
+	cert, err := tls.LoadX509KeyPair(filepath.Join(credentialDir, "runtime-client.pem"), filepath.Join(credentialDir, "runtime-client.key"))
+	if err != nil {
+		t.Fatal("local Runtime fixture credential unavailable")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(offer.CA)) {
+		t.Fatal("missing isolated Guard root")
+	}
+	client, err := guard.NewClient(offer.Origin, "spiffe://platform.example/ns/guard/sa/admission", roots, cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.New(pool)
+	p, _, err := binding.Proposal(receipt, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guard.AdmitAcceptedStep(ctx, store, verifier, client, cp, binding, selection); !errors.Is(err, guard.ErrUnknown) {
+		t.Fatalf("actual committed Guard response loss not unknown: %v", err)
+	}
+	unknown, err := store.GetProposal(ctx, cp.TenantID, p.ID)
+	if err != nil || unknown.State != executionsafety.ProposalCommitAuthorized || unknown.GuardOperationID != "" || unknown.Version != 3 {
+		t.Fatalf("lost HTTP ACK incorrectly advanced local ledger %v", err)
+	}
+	// Reconstruct service/store to model a fresh Runtime invocation. No
+	// synthetic operation ID or direct receipt file is used for linking.
+	linked, err := guard.AdmitAcceptedStep(ctx, postgres.New(pool), verifier, client, cp, binding, selection)
+	if err != nil || linked.State != executionsafety.ProposalSubmittedToGuard || linked.GuardOperationID == "" || linked.Version != 4 {
+		t.Fatalf("actual same-Run retry/link: %v", err)
+	}
+	reused, err := guard.AdmitAcceptedStep(ctx, postgres.New(pool), verifier, client, cp, binding, selection)
+	if err != nil || reused != linked {
+		t.Fatalf("actual repeat changed linked proposal: %v", err)
+	}
+	var rows, links, events int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM runtime_proposals WHERE run_id=$1::uuid),
+        (SELECT count(*) FROM runtime_execution_outbox WHERE run_id=$1::uuid AND event_type='GuardOperationLinked'),
+        (SELECT count(*) FROM runtime_execution_outbox WHERE run_id=$1::uuid AND proposal_id=$2)`, cp.RunID, p.ID).Scan(&rows, &links, &events); err != nil || rows != 1 || links != 1 || events != 4 {
+		t.Fatalf("actual Runtime proposal/link ledger mismatch %d %d %d %v", rows, links, events, err)
+	}
+	var auditRows, auditLinks int
+	if err := pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE guard_operation_id=$3 AND payload_digest=$4)
+        FROM runtime_security_audit_events WHERE tenant_id=$1 AND proposal_id=$2`, cp.TenantID, p.ID, linked.GuardOperationID, p.ActionRequestDigest).Scan(&auditRows, &auditLinks); err != nil || auditRows != 4 || auditLinks != 1 {
+		t.Fatalf("actual independent audit ledger mismatch %d %d %v", auditRows, auditLinks, err)
+	}
+	historical, err := store.GetProposal(ctx, cp.TenantID, p.ID)
+	if err != nil || historical != linked {
+		t.Fatal("independent Runtime readback did not match link")
+	}
+	// Only send the completed operation selector for Guard to independently
+	// read its own different database, exact bytes, key and original identity.
+	tmp := filepath.Join(dir, "runtime-guard-linked.tmp")
+	if err := os.WriteFile(tmp, []byte(linked.GuardOperationID), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, "runtime-guard-linked")); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("RUNTIME_GUARD_SUBMISSION_LINK_PASS run=%s attempt=%s turn=%s step=%s operation=%s proposals=1 links=1 events=4 audit=4 unknown_recovered=true", cp.RunID, cp.AttemptID, cp.TurnID, s.StepID, linked.GuardOperationID)
+	return func() {
+		if _, err := guard.AdmitAcceptedStep(ctx, postgres.New(pool), verifier, client, cp, binding, selection); !errors.Is(err, run.ErrDecisionPreparationDenied) {
+			t.Fatalf("revoked source allowed fresh Runtime submission: %v", err)
+		}
+		got, err := store.GetProposal(ctx, cp.TenantID, p.ID)
+		if err != nil || got != linked {
+			t.Fatal("revocation erased historical Runtime link")
+		}
+		t.Logf("RUNTIME_GUARD_SUBMISSION_REVOKED_PASS run=%s operation=%s historical_link_preserved=true", cp.RunID, linked.GuardOperationID)
+	}
+}
