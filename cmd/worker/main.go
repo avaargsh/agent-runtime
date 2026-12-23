@@ -8,6 +8,7 @@ import (
 
 	"github.com/avaargsh/agent-runtime/internal/activities"
 	"github.com/avaargsh/agent-runtime/internal/decision"
+	"github.com/avaargsh/agent-runtime/internal/startdispatch"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
 	"github.com/avaargsh/agent-runtime/internal/tracecontext"
 	"github.com/avaargsh/agent-runtime/internal/workflows"
@@ -15,18 +16,39 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 )
 
 func main() {
 	endpoint := os.Getenv("DECISION_PLUGIN_URL")
 	databaseURL := os.Getenv("DATABASE_URL")
-	if err := validateStartupConfig(endpoint, databaseURL); err != nil {
+	mode := os.Getenv("RUNTIME_DEV_REFERENCE_ENABLE")
+	reference := mode == "true"
+	if mode != "" && !reference {
+		log.Fatal("invalid reference mode")
+	}
+	address := os.Getenv("TEMPORAL_ADDRESS")
+	tenant := os.Getenv("RUNTIME_DEV_REFERENCE_TENANT")
+	var referenceConfig *pgxpool.Config
+	if reference {
+		var err error
+		referenceConfig, err = startdispatch.LocalReferenceConfig(databaseURL, address, tenant)
+		if err != nil {
+			log.Fatal("invalid local reference Worker configuration")
+		}
+	} else if err := validateStartupConfig(endpoint, databaseURL); err != nil {
 		log.Fatal(err)
 	}
 
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelStartup()
-	pool, err := pgxpool.New(startupCtx, databaseURL)
+	var pool *pgxpool.Pool
+	var err error
+	if reference {
+		pool, err = pgxpool.NewWithConfig(startupCtx, referenceConfig)
+	} else {
+		pool, err = pgxpool.New(startupCtx, databaseURL)
+	}
 	if err != nil {
 		log.Fatalf("connect Runtime PostgreSQL: %v", err)
 	}
@@ -58,22 +80,34 @@ func main() {
 		log.Print("Runtime OTLP recording disabled: invalid or unavailable configuration")
 	}
 
-	w := worker.New(c, workflows.Queue, worker.Options{
+	queue := workflows.Queue
+	if reference {
+		queue = workflows.AcceptedDecisionQueue
+	}
+	w := worker.New(c, queue, worker.Options{
 		Interceptors: []interceptor.WorkerInterceptor{
 			tracecontext.NewActivityTracingInterceptor(tracer),
 		},
 	})
-	w.RegisterWorkflow(workflows.Run)
-	w.RegisterActivity(&activities.Activities{
-		Client:             decision.Client{Endpoint: endpoint, Audit: store},
-		Breakers:           store,
-		Runs:               store,
-		Principals:         store,
-		Execution:          activities.ServerTemporalExecutionResolver{},
-		TemporalTurns:      store,
-		PollInterval:       250 * time.Millisecond,
-		BreakerReadTimeout: 250 * time.Millisecond,
-	})
+	if reference {
+		w.RegisterWorkflowWithOptions(workflows.AcceptedDecision, workflow.RegisterOptions{Name: workflows.AcceptedDecisionWorkflow})
+		w.RegisterActivity(&activities.DecisionPreparation{Store: store, TenantID: tenant})
+		// A wake hint is never permission. Until the independent current
+		// Decision authority adapter is configured, continuation fails closed.
+		w.RegisterActivity(&activities.DecisionContinuation{Store: store})
+	} else {
+		w.RegisterWorkflow(workflows.Run)
+		w.RegisterActivity(&activities.Activities{
+			Client:             decision.Client{Endpoint: endpoint, Audit: store},
+			Breakers:           store,
+			Runs:               store,
+			Principals:         store,
+			Execution:          activities.ServerTemporalExecutionResolver{},
+			TemporalTurns:      store,
+			PollInterval:       250 * time.Millisecond,
+			BreakerReadTimeout: 250 * time.Millisecond,
+		})
+	}
 	runErr := w.Run(worker.InterruptCh())
 	// Run returns after stopping the Worker. Flush independently of the
 	// canceled startup/worker context, even when Run returned an error.

@@ -17,19 +17,26 @@ import (
 	"time"
 
 	"github.com/avaargsh/agent-runtime/internal/acphttp"
+	"github.com/avaargsh/agent-runtime/internal/run"
+	"github.com/avaargsh/agent-runtime/internal/startdispatch"
 	"github.com/avaargsh/agent-runtime/internal/store/postgres"
+	"github.com/avaargsh/agent-runtime/internal/tracecontext"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.temporal.io/sdk/client"
 )
 
 type config struct {
-	dsn          string
-	cert         string
-	key          string
-	ca           string
-	identity     string
-	addr         string
-	safetyPeer   string
-	safetyTenant string
+	dsn               string
+	cert              string
+	key               string
+	ca                string
+	identity          string
+	addr              string
+	safetyPeer        string
+	safetyTenant      string
+	referenceTenant   string
+	referenceTemporal string
+	reference         bool
 }
 
 func readConfig(getenv func(string) string) (config, error) {
@@ -51,6 +58,17 @@ func readConfig(getenv func(string) string) (config, error) {
 	}
 	if c.addr == "" {
 		c.addr = "127.0.0.1:8443"
+	}
+	if mode := getenv("RUNTIME_DEV_REFERENCE_ENABLE"); mode != "" {
+		if mode != "true" || !startdispatch.LocalReferenceAddress(c.addr) {
+			return config{}, errors.New("invalid local reference mode")
+		}
+		c.reference = true
+		c.referenceTenant = getenv("RUNTIME_DEV_REFERENCE_TENANT")
+		c.referenceTemporal = getenv("TEMPORAL_ADDRESS")
+		if _, err := startdispatch.LocalReferenceConfig(c.dsn, c.referenceTemporal, c.referenceTenant); err != nil {
+			return config{}, errors.New("invalid local reference configuration")
+		}
 	}
 	return c, nil
 }
@@ -81,7 +99,16 @@ func runServer(ctx context.Context, c config) error {
 	if err != nil {
 		return err
 	}
-	pool, err := pgxpool.New(ctx, c.dsn)
+	var pool *pgxpool.Pool
+	if c.reference {
+		cfg, e := startdispatch.LocalReferenceConfig(c.dsn, c.referenceTemporal, c.referenceTenant)
+		if e != nil {
+			return e
+		}
+		pool, err = pgxpool.NewWithConfig(ctx, cfg)
+	} else {
+		pool, err = pgxpool.New(ctx, c.dsn)
+	}
 	if err != nil {
 		return fmt.Errorf("create Runtime PostgreSQL pool: %w", err)
 	}
@@ -96,6 +123,35 @@ func runServer(ctx context.Context, c config) error {
 	handler, err := acphttp.NewHandler(store, c.identity)
 	if err != nil {
 		return err
+	}
+
+	if c.reference {
+		temporalClient, e := client.Dial(tracecontext.ClientOptions(c.referenceTemporal))
+		if e != nil {
+			return errors.New("local Temporal unavailable")
+		}
+		defer temporalClient.Close()
+		start, e := acphttp.NewReferenceStartHandler(store, c.identity, c.referenceTenant, func(ctx context.Context, ref run.AcceptedDecisionRef) (string, error) {
+			return startdispatch.StartOrInspectAcceptedDecision(ctx, store, temporalClient, ref)
+		})
+		if e != nil {
+			return e
+		}
+		lifecycle, e := acphttp.NewRunLifecycleInspectionHandler(store, c.identity, c.referenceTenant)
+		if e != nil {
+			return e
+		}
+		previous := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case acphttp.ReferenceStartPath:
+				start.ServeHTTP(w, r)
+			case acphttp.LifecycleInspectPath:
+				lifecycle.ServeHTTP(w, r)
+			default:
+				previous.ServeHTTP(w, r)
+			}
+		})
 	}
 
 	if c.safetyPeer != "" {

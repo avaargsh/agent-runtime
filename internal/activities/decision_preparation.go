@@ -15,7 +15,8 @@ type DecisionCheckpointStore interface {
 }
 
 type DecisionPreparation struct {
-	Store DecisionCheckpointStore
+	Store    DecisionCheckpointStore
+	TenantID string
 }
 
 // PrepareAcceptedDecision crosses only the local durable database boundary.
@@ -27,7 +28,7 @@ func (a *DecisionPreparation) PrepareAcceptedDecision(ctx context.Context, ref r
 		return run.DecisionCheckpoint{}, temporal.NewNonRetryableApplicationError(
 			"accepted decision preparation denied", "DECISION_PREPARATION_DENIED", nil)
 	}
-	if a == nil || a.Store == nil || ref.Validate() != nil || !activity.IsActivity(ctx) {
+	if a == nil || a.Store == nil || ref.Validate() != nil || (a.TenantID != "" && ref.TenantID != a.TenantID) || !activity.IsActivity(ctx) {
 		return deny()
 	}
 	info := activity.GetInfo(ctx)
@@ -50,7 +51,7 @@ func (a *DecisionPreparation) CancelPreparedDecision(ctx context.Context, ref ru
 		return temporal.NewNonRetryableApplicationError(
 			"business cancellation binding denied", "DECISION_CANCELLATION_DENIED", nil)
 	}
-	if a == nil || a.Store == nil || ref.Validate() != nil || !activity.IsActivity(ctx) {
+	if a == nil || a.Store == nil || ref.Validate() != nil || (a.TenantID != "" && ref.TenantID != a.TenantID) || !activity.IsActivity(ctx) {
 		return deny()
 	}
 	info := activity.GetInfo(ctx)
