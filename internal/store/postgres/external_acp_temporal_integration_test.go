@@ -156,7 +156,11 @@ func TestExternalACPAdmissionTemporalRecovery(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "temporal-address"), []byte(server.FrontendHostPort()), 0600); err != nil {
 			t.Fatal(err)
 		}
-		marker := waitContinuationFixture(t, ctx, filepath.Join(dir, "cli-status-verified"), 45*time.Second)
+		limit := 45 * time.Second
+		if os.Getenv("RUNTIME_EXTERNAL_INSTALLED_MODEL_READBACK") == "1" {
+			limit = 90 * time.Second
+		}
+		marker := waitContinuationFixture(t, ctx, filepath.Join(dir, "cli-status-verified"), limit)
 		if string(marker) != runID {
 			t.Fatal("installed CLI verified a different Run")
 		}

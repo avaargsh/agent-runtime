@@ -25,19 +25,24 @@ import (
 	"go.temporal.io/sdk/client"
 )
 
+type literalGuardOffer struct {
+	Origin, CA, CertFile, KeyFile string
+}
+
 // This is only the composed test fixture, never a production discovery or
 // permission registry. The supplied Runtime credential is from the isolated
 // controller, not a Guard database role or an ACP user's bearer token.
 func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Pool, cp run.DecisionCheckpoint,
-	receipt run.DecisionContinuationReceipt, verifier *decision.ContinuationClient, dir, configPath string, configure func(*activities.GuardAdmission), temporalClient client.Client) func() {
+	receipt run.DecisionContinuationReceipt, verifier *decision.ContinuationClient, dir, configPath string, configure func(*activities.GuardAdmission, literalGuardOffer), temporalClient client.Client) func() {
 	t.Helper()
 	if !filepath.IsAbs(configPath) {
 		t.Fatal("absolute bound fixture required")
 	}
 	var offer struct {
-		Origin     string
-		CA         string
-		Submission struct {
+		Origin       string
+		CA           string
+		LiteralFront bool
+		Submission   struct {
 			SchemaVersion string `json:"schema_version"`
 			RunID         string `json:"run_id"`
 			DecisionID    string `json:"decision_id"`
@@ -65,6 +70,12 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 	binding := guard.Binding{AgentReleaseID: receipt.Authority.AgentReleaseID, ConfigDigest: cp.ConfigDigest, PolicyRevision: cp.PolicyRevision, ResourceRef: "payments",
 		Policy: executionsafety.ToolPolicy{CapabilityID: "sre.metrics.read", CapabilityVersion: "1.0.0", PolicyDigest: "sha256:" + hex.EncodeToString(pDigest[:]),
 			EffectClass: executionsafety.EffectReadOnly, Idempotent: true}}
+	if os.Getenv("RUNTIME_LITERAL_COMPOSED_WORKER") != "" {
+		// Match the actual installed worker's explicit metrics policy. The
+		// independent Guard approval is still required and verified.
+		binding.Policy.RequiresApproval = true
+		binding.Policy.ApprovalPolicyRef = "local-metrics-review"
+	}
 	selection := guard.Selection{PlanID: s.PlanID, StepID: s.StepID, CapabilityID: s.Capability.ID, CapabilityVersion: s.Capability.Version, ResourceRef: s.ResourceRef}
 	// Read only the separate test client credential, not the restricted
 	// writer/reader DSNs in the controller's config JSON.
@@ -86,18 +97,31 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, selected, err := guard.AdmitAcceptedMetrics(ctx, store, verifier, client, cp, binding); !errors.Is(err, guard.ErrUnknown) || selected != selection {
-		t.Fatalf("actual committed Guard response loss not unknown: %v", err)
-	}
-	unknown, err := store.GetProposal(ctx, cp.TenantID, p.ID)
-	if err != nil || unknown.State != executionsafety.ProposalCommitAuthorized || unknown.GuardOperationID != "" || unknown.Version != 3 {
-		t.Fatalf("lost HTTP ACK incorrectly advanced local ledger %v", err)
-	}
-	// Reconstruct service/store to model a fresh Runtime invocation. No
-	// synthetic operation ID or direct receipt file is used for linking.
-	linked, selected, err := guard.AdmitAcceptedMetrics(ctx, postgres.New(pool), verifier, client, cp, binding)
-	if err != nil || selected != selection || linked.State != executionsafety.ProposalSubmittedToGuard || linked.GuardOperationID == "" || linked.Version != 4 {
-		t.Fatalf("actual same-Run retry/link: %v", err)
+	var linked executionsafety.Proposal
+	if offer.LiteralFront {
+		// The literal Guard listener is contacted directly; do not invent
+		// a lost ACK. The separate existing source lane proves that fault.
+		var selected guard.Selection
+		var e error
+		linked, selected, e = guard.AdmitAcceptedMetrics(ctx, store, verifier, client, cp, binding)
+		if e != nil || selected != selection || linked.State != executionsafety.ProposalSubmittedToGuard || linked.GuardOperationID == "" || linked.Version != 4 {
+			t.Fatalf("literal Guard initial acceptance did not link exact proposal: %v", e)
+		}
+	} else {
+		if _, selected, err := guard.AdmitAcceptedMetrics(ctx, store, verifier, client, cp, binding); !errors.Is(err, guard.ErrUnknown) || selected != selection {
+			t.Fatalf("actual committed Guard response loss not unknown: %v", err)
+		}
+		unknown, err := store.GetProposal(ctx, cp.TenantID, p.ID)
+		if err != nil || unknown.State != executionsafety.ProposalCommitAuthorized || unknown.GuardOperationID != "" || unknown.Version != 3 {
+			t.Fatalf("lost HTTP ACK incorrectly advanced local ledger %v", err)
+		}
+		// Reconstruct service/store to model a fresh Runtime invocation. No
+		// synthetic operation ID or direct receipt file is used for linking.
+		linkedValue, selected, err := guard.AdmitAcceptedMetrics(ctx, postgres.New(pool), verifier, client, cp, binding)
+		if err != nil || selected != selection || linkedValue.State != executionsafety.ProposalSubmittedToGuard || linkedValue.GuardOperationID == "" || linkedValue.Version != 4 {
+			t.Fatalf("actual same-Run retry/link: %v", err)
+		}
+		linked = linkedValue
 	}
 	reused, selected, err := guard.AdmitAcceptedMetrics(ctx, postgres.New(pool), verifier, client, cp, binding)
 	if err != nil || selected != selection || reused != linked {
@@ -119,7 +143,8 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 		t.Fatal("independent Runtime readback did not match link")
 	}
 	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
-		configure(&activities.GuardAdmission{Store: store, Decision: verifier, Client: client, Binding: binding, TenantID: cp.TenantID})
+		configure(&activities.GuardAdmission{Store: store, Decision: verifier, Client: client, Binding: binding, TenantID: cp.TenantID},
+			literalGuardOffer{Origin: offer.Origin, CA: offer.CA, CertFile: filepath.Join(credentialDir, "runtime-client.pem"), KeyFile: filepath.Join(credentialDir, "runtime-client.key")})
 		if err := temporalClient.SignalWorkflow(ctx, cp.WorkflowID, cp.ExecutionID, workflows.GuardAdmissionReadySignal, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -145,7 +170,7 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 	if err := os.Rename(tmp, filepath.Join(dir, "runtime-guard-linked")); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("RUNTIME_GUARD_SUBMISSION_LINK_PASS run=%s attempt=%s turn=%s step=%s operation=%s proposals=1 links=1 events=4 audit=4 decision_selector=verified_record unknown_recovered=true", cp.RunID, cp.AttemptID, cp.TurnID, s.StepID, linked.GuardOperationID)
+	t.Logf("RUNTIME_GUARD_SUBMISSION_LINK_PASS run=%s attempt=%s turn=%s step=%s operation=%s proposals=1 links=1 events=4 audit=4 decision_selector=verified_record unknown_recovered=%t literal_front=%t", cp.RunID, cp.AttemptID, cp.TurnID, s.StepID, linked.GuardOperationID, !offer.LiteralFront, offer.LiteralFront)
 	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
 		marker := waitContinuationFixture(t, ctx, filepath.Join(dir, "guard-known-read-ready"), 150*time.Second)
 		if string(marker) != linked.GuardOperationID {
