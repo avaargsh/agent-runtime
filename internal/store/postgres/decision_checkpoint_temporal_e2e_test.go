@@ -377,6 +377,7 @@ func recoverAcceptedDecisionWorker(t *testing.T, ctx context.Context, pool *pgxp
 		// paths and URLs to the independent Decision/Guard test process.
 		for _, name := range []string{
 			"DECISION_TRUSTED_TURN_BIN",
+			"DECISION_LIVE_SLI_SRE_BIN", "DECISION_LIVE_SLI_PROM_BIN",
 			"DECISION_LIVE_GUARD_COMPOSED_RUNTIME_ORIGIN",
 			"DECISION_LIVE_GUARD_COMPOSED_RUNTIME_PEER",
 			"DECISION_LIVE_GUARD_COMPOSED_RUNTIME_ROOTS",
