@@ -147,6 +147,20 @@ func TestExternalACPAdmissionTemporalRecovery(t *testing.T) {
 		runs != 1 || starts != 1 || delivered != 1 || turns != 1 || checkpoints != 1 || status != wantStatus {
 		t.Fatalf("external chain duplicated durable work or lost cancellation: %d/%d/%d/%d/%d/%s %v", runs, starts, delivered, turns, checkpoints, status, err)
 	}
+	// Optional independent consumer runs before this exact Temporal server
+	// shuts down. The marker is test coordination, never business authority.
+	if dir := os.Getenv("RUNTIME_EXTERNAL_INSTALLED_STATUS_DIR"); dir != "" {
+		if !filepath.IsAbs(dir) || status != "SUCCEEDED" {
+			t.Fatal("installed result check requires an isolated successful Run")
+		}
+		if err := os.WriteFile(filepath.Join(dir, "temporal-address"), []byte(server.FrontendHostPort()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		marker := waitContinuationFixture(t, ctx, filepath.Join(dir, "cli-status-verified"), 45*time.Second)
+		if string(marker) != runID {
+			t.Fatal("installed CLI verified a different Run")
+		}
+	}
 	t.Logf("external ACP business Run %s, Workflow %s, Temporal execution %s, Attempt %s, Turn %s, recovered %s then %s",
 		runID, receipt.WorkflowID, executionID, checkpoint.AttemptID, checkpoint.TurnID, checkpoint.Phase, status)
 }
