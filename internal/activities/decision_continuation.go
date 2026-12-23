@@ -16,8 +16,9 @@ type DecisionContinuationStore interface {
 // DecisionContinuation has no public caller-controlled endpoint or verifier.
 // Its worker-owned client is a real mTLS reference-only reader.
 type DecisionContinuation struct {
-	Store  DecisionContinuationStore
-	Client *decision.ContinuationClient
+	Store    DecisionContinuationStore
+	Client   *decision.ContinuationClient
+	TenantID string // optional dedicated local-reference tenant fence
 }
 
 // ContinueAcceptedDecision never accepts a receipt from Workflow history or
@@ -27,6 +28,7 @@ func (a *DecisionContinuation) ContinueAcceptedDecision(ctx context.Context, cp 
 	var empty run.DecisionCheckpoint
 	if a == nil || a.Store == nil || a.Client == nil || !activity.IsActivity(ctx) ||
 		cp.AcceptedDecisionRef.Validate() != nil || cp.Phase != run.DecisionWaitingAuthority ||
+		(a.TenantID != "" && a.TenantID != cp.TenantID) ||
 		cp.DecisionID != "" || cp.RecordSHA256 != "" || cp.PlanHash != "" {
 		return empty, run.ErrDecisionPreparationDenied
 	}

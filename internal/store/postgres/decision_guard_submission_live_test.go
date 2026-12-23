@@ -82,7 +82,7 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := guard.AdmitAcceptedStep(ctx, store, verifier, client, cp, binding, selection); !errors.Is(err, guard.ErrUnknown) {
+	if _, selected, err := guard.AdmitAcceptedMetrics(ctx, store, verifier, client, cp, binding); !errors.Is(err, guard.ErrUnknown) || selected != selection {
 		t.Fatalf("actual committed Guard response loss not unknown: %v", err)
 	}
 	unknown, err := store.GetProposal(ctx, cp.TenantID, p.ID)
@@ -91,12 +91,12 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 	}
 	// Reconstruct service/store to model a fresh Runtime invocation. No
 	// synthetic operation ID or direct receipt file is used for linking.
-	linked, err := guard.AdmitAcceptedStep(ctx, postgres.New(pool), verifier, client, cp, binding, selection)
-	if err != nil || linked.State != executionsafety.ProposalSubmittedToGuard || linked.GuardOperationID == "" || linked.Version != 4 {
+	linked, selected, err := guard.AdmitAcceptedMetrics(ctx, postgres.New(pool), verifier, client, cp, binding)
+	if err != nil || selected != selection || linked.State != executionsafety.ProposalSubmittedToGuard || linked.GuardOperationID == "" || linked.Version != 4 {
 		t.Fatalf("actual same-Run retry/link: %v", err)
 	}
-	reused, err := guard.AdmitAcceptedStep(ctx, postgres.New(pool), verifier, client, cp, binding, selection)
-	if err != nil || reused != linked {
+	reused, selected, err := guard.AdmitAcceptedMetrics(ctx, postgres.New(pool), verifier, client, cp, binding)
+	if err != nil || selected != selection || reused != linked {
 		t.Fatalf("actual repeat changed linked proposal: %v", err)
 	}
 	var rows, links, events int
@@ -123,9 +123,9 @@ func submitLiveGuardProposal(t *testing.T, ctx context.Context, pool *pgxpool.Po
 	if err := os.Rename(tmp, filepath.Join(dir, "runtime-guard-linked")); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("RUNTIME_GUARD_SUBMISSION_LINK_PASS run=%s attempt=%s turn=%s step=%s operation=%s proposals=1 links=1 events=4 audit=4 unknown_recovered=true", cp.RunID, cp.AttemptID, cp.TurnID, s.StepID, linked.GuardOperationID)
+	t.Logf("RUNTIME_GUARD_SUBMISSION_LINK_PASS run=%s attempt=%s turn=%s step=%s operation=%s proposals=1 links=1 events=4 audit=4 decision_selector=verified_record unknown_recovered=true", cp.RunID, cp.AttemptID, cp.TurnID, s.StepID, linked.GuardOperationID)
 	return func() {
-		if _, err := guard.AdmitAcceptedStep(ctx, postgres.New(pool), verifier, client, cp, binding, selection); !errors.Is(err, run.ErrDecisionPreparationDenied) {
+		if _, _, err := guard.AdmitAcceptedMetrics(ctx, postgres.New(pool), verifier, client, cp, binding); !errors.Is(err, run.ErrDecisionPreparationDenied) {
 			t.Fatalf("revoked source allowed fresh Runtime submission: %v", err)
 		}
 		got, err := store.GetProposal(ctx, cp.TenantID, p.ID)
