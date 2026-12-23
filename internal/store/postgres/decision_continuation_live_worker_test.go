@@ -64,7 +64,11 @@ func TestVerifiedDecisionContinuationWorkerProcess(t *testing.T) {
 	if os.Getenv("RUNTIME_CONTINUATION_WORKER") != "1" {
 		t.Skip("external live Decision recovery subprocess only")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	timeout := 2 * time.Minute
+	if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") == "1" {
+		timeout = 3 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	required := func(name string) string {
 		t.Helper()
@@ -123,6 +127,11 @@ func waitContinuationFixture(t *testing.T, ctx context.Context, path string, lim
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	for {
+		if filepath.Base(path) == "source-revoked" && os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") == "1" {
+			if _, err := os.Stat(filepath.Join(filepath.Dir(path), "decision-fixture-failed")); err == nil {
+				t.Fatal("independent Decision/Guard fixture failed")
+			}
+		}
 		b, err := os.ReadFile(path)
 		if err == nil && len(b) != 0 {
 			return b
@@ -334,7 +343,11 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 	// four-authority positive, postflight ACL restore and revoked phases.
 	// Allow bounded fixture coordination on race-instrumented runners;
 	// this is not a production activity, recovery or authorization timeout.
-	waitContinuationFixture(t, ctx, filepath.Join(dir, "source-revoked"), 45*time.Second)
+	sourceWait := 45 * time.Second
+	if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") == "1" {
+		sourceWait = 90 * time.Second
+	}
+	waitContinuationFixture(t, ctx, filepath.Join(dir, "source-revoked"), sourceWait)
 	// Even a recovered, committed historical result does not allow new
 	// execution after a source revokes its authority.
 	current, err := store.GetDecisionAuthority(ctx, cp.TenantID, cp.RunID, cp.TurnID)
