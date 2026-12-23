@@ -378,7 +378,7 @@ func recoverAcceptedDecisionWorker(t *testing.T, ctx context.Context, pool *pgxp
 		for _, name := range []string{
 			"DECISION_TRUSTED_TURN_BIN",
 			"DECISION_LIVE_SLI_SRE_BIN", "DECISION_LIVE_SLI_PROM_BIN",
-			"GUARD_EXTERNAL_METRICS_EFFECT", "DECISION_LIVE_FORMAL_REVIEWER_GRANT", "DECISION_LIVE_GUARD_BOUND_CONFIG", "DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_SUBJECT", "DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_ACTOR",
+			"GUARD_EXTERNAL_METRICS_EFFECT", "GUARD_EXTERNAL_KNOWN_READ", "DECISION_LIVE_FORMAL_REVIEWER_GRANT", "DECISION_LIVE_GUARD_BOUND_CONFIG", "DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_SUBJECT", "DECISION_LIVE_GUARD_BOUND_EXPECTED_ACP_ACTOR",
 			"DECISION_LIVE_GUARD_COMPOSED_RUNTIME_ORIGIN",
 			"DECISION_LIVE_GUARD_COMPOSED_RUNTIME_PEER",
 			"DECISION_LIVE_GUARD_COMPOSED_RUNTIME_ROOTS",
@@ -416,6 +416,15 @@ func recoverAcceptedDecisionWorker(t *testing.T, ctx context.Context, pool *pgxp
 			t.Fatalf("actual same-Run Decision Core gate failed: %v %s", err, output)
 		}
 		t.Logf("same-Run independent Decision Core evidence:\n%s", output)
+	}
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+		if result.Phase != run.KnownReadCommitted {
+			t.Fatal("positive result workflow incomplete")
+		}
+		if err := pool.QueryRow(ctx, "SELECT status FROM runs WHERE run_id=$1::uuid", ref.RunID).Scan(&status); err != nil || status != "SUCCEEDED" {
+			t.Fatalf("actual terminal state %s %v", status, err)
+		}
+		return result
 	}
 	if err := c.CancelWorkflow(ctx, ref.WorkflowID, executionID); err != nil {
 		t.Fatal(err)

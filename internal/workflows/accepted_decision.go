@@ -15,6 +15,8 @@ const (
 	AcceptedDecisionReadySignal     = "decision-continuation-ready-v1"
 	GuardAdmissionReadySignal       = "guard-admission-ready-v1"
 	GuardAdmissionCheckpointQuery   = "guard-admission-checkpoint"
+	KnownReadReadySignal            = "guard-known-read-ready-v1"
+	KnownReadCheckpointQuery        = "guard-known-read-checkpoint"
 )
 
 // AcceptedDecisionV1 is the reference-only first business stage of a
@@ -116,6 +118,41 @@ func AcceptedDecision(ctx workflow.Context, ref run.AcceptedDecisionRef) (run.De
 			if linked.Matches(checkpoint) {
 				guardCheckpoint = linked
 			}
+		}
+	}
+	// New histories may inspect a separately authenticated result. The wake
+	// payload carries no outcome or permission. Existing reference histories
+	// retain their prior waiting behavior until a result is explicitly offered.
+	if ctx.Err() == nil && guardCheckpoint.Matches(checkpoint) && workflow.GetVersion(ctx, "verified-guard-known-read-v1", workflow.DefaultVersion, 1) == 1 {
+		var result run.KnownReadCheckpoint
+		if err := workflow.SetQueryHandler(ctx, KnownReadCheckpointQuery, func() (run.KnownReadCheckpoint, error) { return result, nil }); err != nil {
+			return run.DecisionCheckpoint{}, err
+		}
+		wake := workflow.GetSignalChannel(ctx, KnownReadReadySignal)
+		completeCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 45 * time.Second, ScheduleToCloseTimeout: 100 * time.Second, RetryPolicy: &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 2}})
+		attempted := false
+		for ctx.Err() == nil {
+			if err = workflow.Await(ctx, func() bool { return wake.Len() > 0 }); err != nil {
+				break
+			}
+			wake.ReceiveAsync(nil)
+			attempted = true
+			if err = workflow.ExecuteActivity(completeCtx, "CompleteKnownRead", checkpoint, guardCheckpoint).Get(ctx, &result); err != nil {
+				continue
+			}
+			if result.Phase == run.KnownReadCommitted && result.RunID == checkpoint.RunID && result.AttemptID == checkpoint.AttemptID && result.TurnID == checkpoint.TurnID && result.OperationID == guardCheckpoint.OperationID && len(result.EvidenceDigest) == 64 {
+				checkpoint.Phase = run.KnownReadCommitted
+				return checkpoint, nil
+			}
+		}
+		if ctx.Err() != nil && attempted {
+			detached, cancel := workflow.NewDisconnectedContext(ctx)
+			defer cancel()
+			if e := workflow.ExecuteActivity(detached, "InspectKnownReadCheckpoint", checkpoint, guardCheckpoint).Get(detached, &result); e == nil && result.Phase == run.KnownReadCommitted && result.RunID == checkpoint.RunID && result.AttemptID == checkpoint.AttemptID && result.TurnID == checkpoint.TurnID && result.OperationID == guardCheckpoint.OperationID && len(result.EvidenceDigest) == 64 {
+				checkpoint.Phase = run.KnownReadCommitted
+				return checkpoint, nil
+			}
+			return run.DecisionCheckpoint{}, temporal.NewNonRetryableApplicationError("protected read completion remains uncertain", "KNOWN_READ_COMPLETION_UNCERTAIN", nil)
 		}
 	}
 	// Even a committed Decision acceptance is not business success or a
