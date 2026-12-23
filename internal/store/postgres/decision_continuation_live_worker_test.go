@@ -316,7 +316,11 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 	if err := os.WriteFile(filepath.Join(dir, "runtime-accepted"), []byte("accepted"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	waitContinuationFixture(t, ctx, filepath.Join(dir, "source-revoked"), 15*time.Second)
+	// This marker follows independent Guard subprocesses for the live
+	// four-authority positive, postflight ACL restore and revoked phases.
+	// Allow bounded fixture coordination on race-instrumented runners;
+	// this is not a production activity, recovery or authorization timeout.
+	waitContinuationFixture(t, ctx, filepath.Join(dir, "source-revoked"), 45*time.Second)
 	// Even a recovered, committed historical result does not allow new
 	// execution after a source revokes its authority.
 	current, err := store.GetDecisionAuthority(ctx, cp.TenantID, cp.RunID, cp.TurnID)
