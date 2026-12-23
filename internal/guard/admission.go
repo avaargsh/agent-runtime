@@ -21,8 +21,40 @@ type Store interface {
 // independently check current authority before recording any operation.
 func AdmitAcceptedStep(ctx context.Context, store Store, verifier *decision.ContinuationClient, client *Client,
 	checkpoint run.DecisionCheckpoint, binding Binding, selection Selection) (executionsafety.Proposal, error) {
-	var empty executionsafety.Proposal
-	if store == nil || verifier == nil || client == nil || checkpoint.AcceptedDecisionRef.Validate() != nil ||
+	if client == nil {
+		return executionsafety.Proposal{}, ErrDenied
+	}
+	receipt, err := freshAcceptedReceipt(ctx, store, verifier, checkpoint)
+	if err != nil {
+		return executionsafety.Proposal{}, err
+	}
+	return submitAccepted(ctx, store, client, receipt, binding, selection)
+}
+
+// AdmitAcceptedMetrics obtains the exact selector from the immutable
+// Decision record instead of a fixture, caller or signal. Guard still
+// independently verifies the resolved step and current authorities.
+func AdmitAcceptedMetrics(ctx context.Context, store Store, verifier *decision.ContinuationClient, client *Client,
+	checkpoint run.DecisionCheckpoint, binding Binding) (executionsafety.Proposal, Selection, error) {
+	if client == nil {
+		return executionsafety.Proposal{}, Selection{}, ErrDenied
+	}
+	receipt, err := freshAcceptedReceipt(ctx, store, verifier, checkpoint)
+	if err != nil {
+		return executionsafety.Proposal{}, Selection{}, err
+	}
+	selected, err := verifier.ReadMetricsSelection(ctx, receipt)
+	if err != nil {
+		return executionsafety.Proposal{}, Selection{}, err
+	}
+	selection := Selection{PlanID: selected.PlanID, StepID: selected.StepID, CapabilityID: selected.CapabilityID, CapabilityVersion: selected.CapabilityVersion, ResourceRef: selected.ResourceRef}
+	proposal, err := submitAccepted(ctx, store, client, receipt, binding, selection)
+	return proposal, selection, err
+}
+
+func freshAcceptedReceipt(ctx context.Context, store Store, verifier *decision.ContinuationClient, checkpoint run.DecisionCheckpoint) (run.DecisionContinuationReceipt, error) {
+	var empty run.DecisionContinuationReceipt
+	if store == nil || verifier == nil || checkpoint.AcceptedDecisionRef.Validate() != nil ||
 		checkpoint.Phase != run.DecisionAccepted {
 		return empty, ErrDenied
 	}
@@ -44,6 +76,11 @@ func AdmitAcceptedStep(ctx context.Context, store Store, verifier *decision.Cont
 		receipt.PlanHash != checkpoint.PlanHash {
 		return empty, ErrDenied
 	}
+	return receipt, nil
+}
+
+func submitAccepted(ctx context.Context, store Store, client *Client, receipt run.DecisionContinuationReceipt, binding Binding, selection Selection) (executionsafety.Proposal, error) {
+	var empty executionsafety.Proposal
 	p, err := store.CommitAcceptedGuardProposal(ctx, receipt, binding, selection)
 	if err != nil {
 		return empty, err

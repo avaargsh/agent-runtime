@@ -13,6 +13,8 @@ const (
 	AcceptedDecisionQueue           = "runtime-accepted-decision-development-v1"
 	AcceptedDecisionCheckpointQuery = "decision-checkpoint"
 	AcceptedDecisionReadySignal     = "decision-continuation-ready-v1"
+	GuardAdmissionReadySignal       = "guard-admission-ready-v1"
+	GuardAdmissionCheckpointQuery   = "guard-admission-checkpoint"
 )
 
 // AcceptedDecisionV1 is the reference-only first business stage of a
@@ -28,6 +30,10 @@ func AcceptedDecision(ctx workflow.Context, ref run.AcceptedDecisionRef) (run.De
 	if err := workflow.SetQueryHandler(ctx, AcceptedDecisionCheckpointQuery, func() (run.DecisionCheckpoint, error) {
 		return checkpoint, nil
 	}); err != nil {
+		return run.DecisionCheckpoint{}, err
+	}
+	var guardCheckpoint run.GuardAdmissionCheckpoint
+	if err := workflow.SetQueryHandler(ctx, GuardAdmissionCheckpointQuery, func() (run.GuardAdmissionCheckpoint, error) { return guardCheckpoint, nil }); err != nil {
 		return run.DecisionCheckpoint{}, err
 	}
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -84,6 +90,32 @@ func AcceptedDecision(ctx workflow.Context, ref run.AcceptedDecisionRef) (run.De
 				continue
 			}
 			checkpoint = accepted
+		}
+	}
+	// This new stage is an explicit wake hint, never a Permit. Replay-safe
+	// versioning leaves preexisting histories at their former waiting point.
+	if ctx.Err() == nil && checkpoint.Phase == run.DecisionAccepted &&
+		workflow.GetVersion(ctx, "verified-guard-admission-v1", workflow.DefaultVersion, 1) == 1 {
+		wake := workflow.GetSignalChannel(ctx, GuardAdmissionReadySignal)
+		admissionCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			StartToCloseTimeout: 2*time.Minute + 15*time.Second, ScheduleToCloseTimeout: 5 * time.Minute,
+			RetryPolicy: &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 2},
+		})
+		for guardCheckpoint.Phase == "" {
+			if err = workflow.Await(ctx, func() bool { return wake.Len() > 0 }); err != nil {
+				break
+			}
+			wake.ReceiveAsync(nil)
+			var linked run.GuardAdmissionCheckpoint
+			if err = workflow.ExecuteActivity(admissionCtx, "AdmitMetrics", checkpoint).Get(ctx, &linked); err != nil {
+				if ctx.Err() != nil {
+					break
+				}
+				continue
+			}
+			if linked.Matches(checkpoint) {
+				guardCheckpoint = linked
+			}
 		}
 	}
 	// Even a committed Decision acceptance is not business success or a

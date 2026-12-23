@@ -40,10 +40,13 @@ func main() {
 		log.Fatal(err)
 	}
 
+	authority, err := loadReferenceAuthority(reference, os.Getenv("RUNTIME_DEV_REFERENCE_AUTHORITY_CONFIG"))
+	if err != nil {
+		log.Fatal("invalid isolated reference authority configuration")
+	}
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelStartup()
 	var pool *pgxpool.Pool
-	var err error
 	if reference {
 		pool, err = pgxpool.NewWithConfig(startupCtx, referenceConfig)
 	} else {
@@ -92,9 +95,9 @@ func main() {
 	if reference {
 		w.RegisterWorkflowWithOptions(workflows.AcceptedDecision, workflow.RegisterOptions{Name: workflows.AcceptedDecisionWorkflow})
 		w.RegisterActivity(&activities.DecisionPreparation{Store: store, TenantID: tenant})
-		// A wake hint is never permission. Until the independent current
-		// Decision authority adapter is configured, continuation fails closed.
-		w.RegisterActivity(&activities.DecisionContinuation{Store: store})
+		// No configured authority means these wake hints fail closed.
+		w.RegisterActivity(&activities.DecisionContinuation{Store: store, Client: authority.Decision, TenantID: tenant})
+		w.RegisterActivity(&activities.GuardAdmission{Store: store, Decision: authority.Decision, Client: authority.Guard, Binding: authority.Binding, TenantID: tenant})
 	} else {
 		w.RegisterWorkflow(workflows.Run)
 		w.RegisterActivity(&activities.Activities{
