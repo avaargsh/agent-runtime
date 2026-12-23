@@ -49,6 +49,22 @@ Runtime may persist an operation reference and a read/query projection for Run r
 The Runtime may retry its idempotent request to Guard only when the same guard_submission_key (HTTP Idempotency-Key) and identical logical ActionRequest are reused. EngageGuard returns the original server-generated operation_id for a duplicate request. This is not permission to repeat the underlying provider side effect. A Compute provider retry is owned only by Compute CP and must reuse the same `compute_operation_id` and provider request digest.
 
 
+### 1.2.1 Accepted SRE Decision to Guard admission (development candidate)
+
+The Runtime-owned `internal/guard.AdmitAcceptedStep` entry point is deliberately not mounted on any public API or default worker. It accepts an already committed first-turn Decision checkpoint and an independently configured, exact metrics-only capability binding. The current Decision mTLS verifier must return the same receipt; PostgreSQL rechecks that receipt, active Run, Attempt, breaker, first Turn, immutable service target and current intent revision under the existing locks. The TurnIntent, Proposal create/prepare/commit and audit events commit together before network I/O. There is no new migration or second ledger.
+
+The pre-Guard `ActionRequestDigest` for this path is `sha256:` plus the Guard submission-byte domain hash of the exact JSON selector. It is not an ActionRequest/Permit hash. The client pins the Guard SPIFFE server certificate, never follows redirects or uses an environment proxy, and does not automatically replay POST after a lost response. A fresh invocation rechecks Decision and current local intent, then sends the same key and bytes. Guard independently verifies current authority and returns its own operation ID. The Runtime stores that ID through `LinkGuardOperation`. An uncertain response leaves `COMMIT_AUTHORIZED` unresolved; a new key is forbidden. Revocation denies resubmission while preserving any historical linked operation.
+
+Local verification (a disposable PostgreSQL database only):
+
+```sh
+go test -race ./internal/guard
+TEST_DATABASE_URL=<disposable-DSN> go test -race ./internal/store/postgres \
+  -run 'TestAcceptedGuardProposal|TestProposalPostgresLifecycle|TestAdvanceTurnIntent|TestCommitBeforeIntentCorrection'
+```
+
+The PostgreSQL tests use synthetic Decision receipts to isolate the transaction. ACP's source-pinned golden-path orchestration exercises the actual Decision/Runtime/Guard services for the same Run, including an admitted operation whose HTTP response is deliberately dropped after Guard commit. The fixture proves admission and historical correlation only. It neither issues a Permit nor invokes an MCP tool or reports business success; the default worker still waits for the separately authorized execution/result stage.
+
 ### 1.3 RunIntent, Compute and Sandbox ownership
 
 - Agent Control Plane owns run_intent_id and the canonical request digest. Runtime creates run_id and workflow_id only after accepting the intent, and persists the unique mapping before starting Temporal.

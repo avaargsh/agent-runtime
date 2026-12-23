@@ -54,6 +54,16 @@ func (s *Store) CreateTurnIntent(ctx context.Context, intent TurnIntent) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := createTurnIntentTx(ctx, tx, intent); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit TurnIntent creation: %w", err)
+	}
+	return nil
+}
+
+func createTurnIntentTx(ctx context.Context, tx pgx.Tx, intent TurnIntent) error {
 	now := time.Now().UTC()
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO runtime_turn_intents
@@ -78,9 +88,6 @@ func (s *Store) CreateTurnIntent(ctx context.Context, intent TurnIntent) error {
 		if existing.Revision != intent.Revision || existing.Complete != intent.Complete {
 			return ErrTurnRevisionConflict
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit TurnIntent creation: %w", err)
 	}
 	return nil
 }
@@ -205,6 +212,16 @@ func (s *Store) CreateProposal(ctx context.Context, proposal executionsafety.Pro
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := createProposalTx(ctx, tx, validated, policyJSON); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit Tool Proposal creation: %w", err)
+	}
+	return nil
+}
+
+func createProposalTx(ctx context.Context, tx pgx.Tx, validated executionsafety.Proposal, policyJSON []byte) error {
 	// TurnIntent is always the first write lock. A replay must be resolved
 	// before comparing against the latest revision: the original Proposal may
 	// already have been prepared, superseded or committed after its ACK was lost.
@@ -216,9 +233,6 @@ func (s *Store) CreateProposal(ctx context.Context, proposal executionsafety.Pro
 	if err == nil {
 		if !sameProposalIdentity(existing, validated) {
 			return ErrProposalIdentityConflict
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return fmt.Errorf("commit idempotent Proposal create replay: %w", err)
 		}
 		return nil
 	}
@@ -246,9 +260,6 @@ func (s *Store) CreateProposal(ctx context.Context, proposal executionsafety.Pro
 	}
 	if err := appendProposalEvent(ctx, tx, "ToolProposalCreated", validated, now); err != nil {
 		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit Tool Proposal creation: %w", err)
 	}
 	return nil
 }

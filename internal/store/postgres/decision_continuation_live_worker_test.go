@@ -170,6 +170,16 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 		t.Fatal(err)
 	}
 	verify.Env = append(verify.Env, "DECISION_LIVE_RUNTIME_CONTINUATION_DIR="+dir)
+	boundConfig := ""
+	if os.Getenv("RUNTIME_GUARD_SUBMISSION") == "1" {
+		boundConfig = os.Getenv("DECISION_LIVE_GUARD_BOUND_CONFIG")
+		if boundConfig == "" {
+			t.Fatal("bound fixture required for Runtime submission")
+		}
+	}
+	if boundConfig != "" {
+		verify.Env = append(verify.Env, "DECISION_LIVE_GUARD_RUNTIME_BRIDGE=1")
+	}
 	var log bytes.Buffer
 	verify.Stdout, verify.Stderr = &log, &log
 	if err := verify.Start(); err != nil {
@@ -316,6 +326,10 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 	if err := os.WriteFile(filepath.Join(dir, "runtime-accepted"), []byte("accepted"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	var verifyRevokedGuard func()
+	if boundConfig != "" {
+		verifyRevokedGuard = submitLiveGuardProposal(t, ctx, pool, result, durable, actual.Client, dir, boundConfig)
+	}
 	// This marker follows independent Guard subprocesses for the live
 	// four-authority positive, postflight ACL restore and revoked phases.
 	// Allow bounded fixture coordination on race-instrumented runners;
@@ -329,6 +343,9 @@ func recoverLiveDecisionContinuation(t *testing.T, ctx context.Context, pool *pg
 	}
 	if _, err := actual.Client.Verify(ctx, current); !errors.Is(err, run.ErrDecisionPreparationDenied) {
 		t.Fatalf("revoked Evidence re-authorized accepted Decision: %v", err)
+	}
+	if verifyRevokedGuard != nil {
+		verifyRevokedGuard()
 	}
 	if err := os.WriteFile(filepath.Join(dir, "runtime-denied"), []byte("denied"), 0600); err != nil {
 		t.Fatal(err)
