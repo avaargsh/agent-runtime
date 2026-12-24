@@ -164,7 +164,11 @@ That command printed `SERVING`.
 
 ### Start the Worker
 
-Leave `RUNTIME_DEV_REFERENCE_ENABLE` and `RUNTIME_DEV_REFERENCE_TENANT` unset for this ordinary quickstart. The isolated ACP reference-only mode is separate and explicitly opt-in.
+Leave `RUNTIME_DEV_REFERENCE_ENABLE`, `RUNTIME_DEV_REFERENCE_TENANT`, and
+`RUNTIME_DEV_REFERENCE_AUTHORITY_CONFIG` unset for this ordinary quickstart.
+The isolated ACP reference-only mode is separate and explicitly opt-in.
+A non-empty authority config path is rejected at Worker startup outside that
+mode, before PostgreSQL or Temporal is contacted.
 
 From the repository root:
 
@@ -319,4 +323,13 @@ MCP, or protected-effect authority. A STARTED response confirms actual Temporal
 history for that exact reference, not task completion; preparation may remain
 WAITING_AUTHORITY. A lost HTTP reply is recoverable by repeating the same explicit
 authorized start: previously delivered outbox state must match actual history.
+In isolated reference-only mode, `RUNTIME_DEV_REFERENCE_AUTHORITY_CONFIG`
+is an optional absolute path to a private regular operator-provided JSON file
+(schema `runtime.reference-authority.v1`). Leave it unset for the default
+reference path: Decision continuation and Guard admission wake hints fail
+closed without configured authority clients. The config accepts only numeric
+loopback HTTPS endpoints with explicit peer identity and TLS credentials;
+Guard and metrics bindings must be configured together. Do not use production
+credentials, commit the file or private keys, or supply the path from Agent
+inputs. A configured client is not authorization for a Run or effect.
 This mode is not a production dispatch contract.
