@@ -123,12 +123,15 @@ whose expected final response is not what the commands below produce.
 
 ```sh
 curl -fsSL -o /tmp/temporal_cli_1.10.0_linux_amd64.tar.gz \
-  https://github.com/temporalio/cli/releases/download/v1.10.0/temporal_cli_1.10.0_linux_amd64.tar.gz
-sudo tar -C /usr/local/bin -xzf /tmp/temporal_cli_1.10.0_linux_amd64.tar.gz temporal
-temporal version
+  https://github.com/temporalio/cli/releases/download/v1.10.0/temporal_cli_1.10.0_linux_amd64.tar.gz &&
+printf '%s  %s\n' \
+  521f461f3d108902763bb71e85cd0fd382dc9357b59604ae03da6ae734d16890 \
+  /tmp/temporal_cli_1.10.0_linux_amd64.tar.gz | sha256sum -c - &&
+sudo tar -C /usr/local/bin -xzf /tmp/temporal_cli_1.10.0_linux_amd64.tar.gz temporal &&
+temporal --version
 ```
 
-`temporal version` reported `temporal version 1.10.0 (Server 1.32.2, UI 2.56.1)`.
+`temporal --version` reported `temporal version 1.10.0 (Server 1.32.2, UI 2.56.1)`.
 
 - PostgreSQL 17 on `127.0.0.1:5432`. The Go workflow uses `image: postgres:17`. This path used PostgreSQL 17.12.
 
