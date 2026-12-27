@@ -38,6 +38,8 @@ func TestReadmeLocalQuickstartMatchesCode(t *testing.T) {
 		"Do not drop the database",
 		"sudo pg_ctlcluster 17 main stop",
 		"temporal server start-dev",
+		"temporal --version",
+		"sha256sum -c -",
 		"temporal workflow describe --address 127.0.0.1:7233 --workflow-id '<printed workflow_id>'",
 	} {
 		if !strings.Contains(prose, phrase) {
